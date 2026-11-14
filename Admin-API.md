@@ -23,7 +23,10 @@ The Admin API always needs `[database]`. It does not need S3.
 
 ### Keep it private
 
-The key opens every endpoint: there are no read-only keys or per-endpoint rights. So:
+`api_key` opens every endpoint. For tools that only read, such as monitoring and dashboards, set
+a second key, `read_only_api_key`. It works for `GET` requests only, and any other method made
+with it gets `403 {"error":"API key is read-only"}`. It follows the same rules as `api_key` and
+must differ from it. There are no per-endpoint rights beyond that. So:
 
 - Listen on `127.0.0.1` or a private address, not on the internet.
 - Set `allowed_hosts` to the addresses of the machines that call it. Use IP addresses or CIDR
@@ -405,6 +408,7 @@ What each right letter means, and the same-domain rule: [Shared Mailboxes](Share
 | Sora exits at start-up with `API key must be at least 16 characters` | The key is too short (or is the example placeholder). | Use `openssl rand -hex 32`. |
 | `403 {"error":"Host not allowed"}` | Your address is not in `allowed_hosts`, or the entry is a host name. | Add the caller's IP or CIDR. |
 | `403 {"error":"Invalid API key"}` | Wrong key, or a reload changed it. | Check `api_key`; after SIGHUP the file's key is used. |
+| `403 {"error":"API key is read-only"}` | A `POST`, `PUT` or `DELETE` was sent with `read_only_api_key`. | Use `api_key` for changes. |
 | `405 Method not allowed` on `GET /admin/accounts` | There is no "list all accounts" call. | Use `/admin/usage/accounts` or `/admin/domains/{domain}/accounts`. |
 | `409` or `400` when creating an account | The address already exists, or belongs to an account in its deletion grace period. | Check with `/exists`; restore or purge the old account. |
 | `400 user_email is required for kick operation` | The body used `email`. | Send `user_email`. |

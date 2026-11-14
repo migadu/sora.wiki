@@ -19,7 +19,7 @@ On SIGHUP, these keys are applied without a restart:
 
 | Type | Reloaded keys |
 |---|---|
-| `http_admin_api` | `api_key`, `allowed_hosts` |
+| `http_admin_api` | `api_key`, `read_only_api_key`, `allowed_hosts` |
 | `http_user_api` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
 | `user_api_proxy` | `jwt_secret` |
 
@@ -47,6 +47,7 @@ allowed_hosts = ["127.0.0.1", "10.0.0.0/24"]
 | `name` | string | required | Name in logs. |
 | `addr` | string | required | Listen address, such as `":8080"` or `"127.0.0.1:8080"`. |
 | `api_key` | string | none | Bearer token for every request. At least 16 characters. Empty: the server is skipped. |
+| `read_only_api_key` | string | none | Optional second key for tools that only read, such as monitoring. Accepted for `GET` requests only; any other method gets `403 API key is read-only`. Same rules as `api_key`, and it must differ from it. Removing it on a reload revokes it. |
 | `allowed_hosts` | list | `[]` | Client IP addresses and CIDR blocks allowed to connect. Empty allows everyone. Host names never match. |
 | `max_connections` | int | `0` | Most concurrent connections; `0` is no limit. |
 | `max_message_size` | size | `"50mb"` | Largest request to `POST /admin/mail/deliver`. |

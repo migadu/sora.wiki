@@ -204,7 +204,7 @@ It parses the file and checks server types, master passwords and duplicate names
 | `imap_proxy` | `max_auth_errors`, `auth_idle_timeout`, `command_timeout`, `absolute_session_timeout`, `min_bytes_per_minute`, `master_sasl_username`, `master_sasl_password` |
 | `pop3_proxy`, `managesieve_proxy` | as `imap_proxy`, plus `debug` |
 | `lmtp_proxy` | `absolute_session_timeout`, `max_message_size` |
-| `http_admin_api` | `api_key`, `allowed_hosts` |
+| `http_admin_api` | `api_key`, `read_only_api_key`, `allowed_hosts` |
 | `http_user_api` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
 | `user_api_proxy` | `jwt_secret` |
 
