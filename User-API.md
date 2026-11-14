@@ -34,9 +34,7 @@ bytes. With an empty secret, the server is skipped and the log says
 ### Pick the right node
 
 The User API always needs `[database]`. To serve message bodies (`/raw` and `/body`) it also
-needs S3, which Sora sets up only on a node that runs an IMAP, POP3 or LMTP server. Run the
-User API on such a node. On a node without one, every body request answers
-`503 Storage temporarily unavailable`.
+needs S3.
 
 Behind a load balancer or reverse proxy, the API sees the proxy's address, not the user's.
 That matters for `allowed_hosts` and for the login rate limiter. Use PROXY protocol to pass
@@ -104,11 +102,11 @@ curl -s -H "Authorization: Bearer $TOKEN" "$SORA_USER/user/mailboxes?subscribed=
 
 ```json
 {"mailboxes": [{"name": "INBOX", "path": "INBOX", "subscribed": true,
-                "total": 142, "unseen": 5, "uid_next": 0}],
+                "total": 142, "unseen": 5, "uid_next": 3871}],
  "count": 1}
 ```
 
-`uid_next` is always `0`. The list includes shared mailboxes the user may see.
+`uid_next` is the UID the next message added to the mailbox gets. The list includes shared mailboxes the user may see.
 
 Create, subscribe, unsubscribe and delete:
 
@@ -124,8 +122,8 @@ Notes:
 
 - `/` separates levels. In a URL you can write it as it is or as `%2F`. Missing parent
   mailboxes are created.
-- Percent-encode spaces and other special characters (`My%20Folder`). The server decodes
-  mailbox names twice, so a `+` in a name must be sent as `%252B` and a `%` as `%2525`.
+- Percent-encode spaces and other special characters (`My%20Folder`, `%2B` for `+`, `%25` for
+  `%`). The server decodes a mailbox name once.
 - You cannot delete `INBOX` (`403`) or a mailbox with child mailboxes (`409`).
 - A deleted mailbox's messages are removed in the background; an operator can still restore
   them for a while (see [Admin API](Admin-API#restore-mail-a-user-deleted)).
@@ -175,8 +173,8 @@ Mail that arrived moments ago may not be uploaded yet. Then you get `503` with `
 (try again shortly) or `Retry-After: 30` (storage is unreachable). `410` means the body is
 gone for good.
 
-The `id` endpoints work on messages in the user's own mailboxes. A message in someone else's
-shared mailbox shows up in lists and searches, but its `id` answers `404`.
+The `id` endpoints work on every message the user can list, also in someone else's shared
+mailbox, subject to that mailbox's rights as in IMAP.
 
 ## Mark as read, flag and tag
 
@@ -213,9 +211,8 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   "$SORA_USER/user/mailboxes/INBOX/search?q=quarterly%20report"
 ```
 
-A message matches when the text appears in its subject, in the first sender's address or name,
-in the first `To` recipient's address or name, or in the first `Cc` address; or when every word
-of the query appears in its body text. `q` is plain text: there are no `from:` style prefixes
+A message matches when the text appears in its subject or in any sender's, `To` recipient's or
+`Cc` recipient's address or name; or when every word of the query appears in its body text. `q` is plain text: there are no `from:` style prefixes
 and no other parameters.
 
 At most 100 matches come back, newest first. When more matched, `truncated` is `true`; ask
@@ -296,20 +293,18 @@ backends do not read `X-Forwarded-For`.
 Every backend and the proxy need the same `jwt_secret`, and the backends the same
 `token_issuer`.
 
-The proxy answers CORS preflights only for `/user/auth/*`. Browser apps on another origin
-cannot call the other endpoints through it; serve them from the same origin, or put a reverse
-proxy in front that handles `OPTIONS`.
+CORS preflights need no token at the proxy: they are answered with the backend's CORS
+headers, so browser apps on another origin can call every endpoint through the proxy, as they
+can on a backend.
 
 ## Common problems
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | The log says `HTTP User API server enabled but no JWT secret configured - skipping` | `jwt_secret` is empty. | Set a secret of at least 32 bytes. |
-| Tokens expire after 24 hours although `token_duration = "7d"` | Durations use Go syntax, which has no days. | Write `"168h"`. |
 | Every call answers `401 Invalid or expired token` after a reload | `jwt_secret` changed. | Expected: users log in again. |
-| `/raw` and `/body` always answer `503 Storage temporarily unavailable` | The node runs no IMAP, POP3 or LMTP server, so it has no S3 access. | Run the User API on a mail node. |
 | A user is blocked from logging in after others failed | Behind a proxy without PROXY protocol, all users share the proxy's address in the rate limiter. | Enable PROXY protocol on both sides, as above. |
 | The browser blocks the response | The page's origin is not in `allowed_origins`. | Add the exact origin. |
-| `500` when subscribing to a mailbox | The mailbox does not exist. | Create it first. |
+| `404 Mailbox not found` when subscribing to a mailbox | The mailbox does not exist. | Create it first. |
 | A deleted message is still listed | `DELETE` only sets `\Deleted`. | Expunge from an IMAP client, or hide `\Deleted` messages. |
 | A search misses words in a long-past message | The body index is subject to `fts_retention`. | See [Search](Search). |

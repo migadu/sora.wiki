@@ -21,7 +21,6 @@ The backends do not join the cluster. They gain nothing from it unless they use 
 
 - Three working proxy nodes, set up as in [Proxy and Backends setup](Setup-Proxy-and-Backends), running the same Sora version, with the config in `/etc/sora/config.toml` and the shipped systemd unit.
 - A private network between the nodes.
-- A distinct host name on each node. Sora's connection tracking tells nodes apart by host name, so two nodes called `localhost` would ignore each other. Check with `hostname`; set it with `hostnamectl set-hostname proxy1.example.com`.
 - NTP running on every node. Nodes ignore cluster messages more than 5 minutes old by their own clock.
 - For the checks below: an `http_admin_api` listener on each node (here on `127.0.0.1:8080`) and `[admin_cli]` set up for `sora-admin`. See [HTTP APIs configuration](Config-HTTP-APIs).
 - A test account, here `alice@example.com`.
@@ -49,6 +48,7 @@ peers = ["10.0.0.12:7946", "10.0.0.13:7946"]
 secret_key = "PASTE-THE-KEY-FROM-STEP-1"
 
 [cluster.affinity]
+enabled = true
 ttl = "24h"
 cleanup_interval = "1h"
 cache_path = "/var/cache/sora/affinity.db"
@@ -65,6 +65,7 @@ peers = ["10.0.0.11:7946", "10.0.0.13:7946"]
 secret_key = "PASTE-THE-KEY-FROM-STEP-1"
 
 [cluster.affinity]
+enabled = true
 ttl = "24h"
 cleanup_interval = "1h"
 cache_path = "/var/cache/sora/affinity.db"
@@ -81,6 +82,7 @@ peers = ["10.0.0.11:7946", "10.0.0.12:7946"]
 secret_key = "PASTE-THE-KEY-FROM-STEP-1"
 
 [cluster.affinity]
+enabled = true
 ttl = "24h"
 cleanup_interval = "1h"
 cache_path = "/var/cache/sora/affinity.db"
@@ -89,9 +91,9 @@ cache_path = "/var/cache/sora/affinity.db"
 Why it looks like this:
 
 - `addr` is each node's own private IP address. Sora both listens on it and tells the others to use it, so `0.0.0.0` or a host name does not work.
-- `peers` lists the other two nodes, never the node itself.
+- `peers` lists the other two nodes. (An entry for the node's own address would be dropped, so one shared list works too.)
 - `node_id` decides the leader: the smallest name leads. The zero-padded numbers keep `node-10` from sorting before `node-2` later.
-- `cache_path` keeps affinity entries on disk across restarts. `/var/cache/sora` is writable under the shipped systemd unit.
+- `[cluster.affinity] enabled = true` runs the shared affinity store; `cache_path` keeps its entries on disk across restarts. `/var/cache/sora` is writable under the shipped systemd unit.
 
 ## Step 3: create the cache directory
 
@@ -201,24 +203,24 @@ On each node's metrics endpoint, `sora_connection_tracker_users{protocol="IMAP"}
 
 **Adding a node.** Give it a new `node_id` (`node-04`), its own `addr` and host name, the same `secret_key`, and the other nodes as `peers`. Open the firewall both ways. It joins as it starts. Add it to the other nodes' `peers` at their next restart, so they can find it if they restart while it is the only one up.
 
-**Removing a node.** Stop it. The others notice at once (it announces that it leaves) and drop its connection counts within 5 minutes. Take it out of the other nodes' `peers`, or they keep retrying it every 10 seconds after their next restart.
+**Removing a node.** Stop it. The others notice at once (it announces that it leaves) and drop its connection counts within 5 minutes. Take it out of the other nodes' `peers`, or they keep trying to re-join it.
 
 **Changing the key.** Nodes with different keys cannot talk. Change `secret_key` on all nodes and restart them together.
 
-**After a network outage.** If the nodes were cut off from each other for more than about 30 seconds, they may stay apart after the network returns. If the nodes name different leaders, restart the nodes of the smaller side.
+**After a network outage.** When the network returns, the nodes re-join the peers in their lists and agree on one leader again.
 
 ## Common problems
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Sora exits at startup with `cluster addr '...' must be a specific IP address reachable from other nodes` | `addr` is missing, `0.0.0.0`, `::` or `localhost`. | Set `addr` to the node's private IPv4 address. |
-| Sora exits with `failed to create memberlist` | `addr` is a host name, an IPv6 address, or an address this host does not have, or the port is in use. | Use the node's own IPv4 address; check `ss -lntup \| grep 7946`. |
+| Sora exits at startup with `cluster addr '...' must be a specific IP address reachable from other nodes` | `addr` is missing, `0.0.0.0`, `::` or `localhost`. | Set `addr` to the node's private IP address. |
+| Sora exits with `failed to create memberlist` | `addr` is a host name or an address this host does not have, or the port is in use. | Use the node's own IP address; check `ss -lntup \| grep 7946`. |
 | Sora exits with `cluster secret_key is required when cluster mode is enabled` | No `secret_key`. | Add the key from step 1. |
 | Sora exits with `cluster secret_key must be 32 bytes` | The key was shortened or is not from `openssl rand -base64 32`. | Generate a new key, use it everywhere. |
 | `Failed to join cluster peers`, then `Cluster: Retry join failed` every 10 seconds | The peer is down, the firewall blocks TCP, or the keys differ. | Check the peer runs; `nc -zv 10.0.0.12 7946`; compare `secret_key` on both nodes. |
 | The nodes agree on the leader, but affinity is not shared and connection counts take up to half a minute to change on the other nodes | UDP 7946 is blocked. Joins, kicks and the 30-second state swap use TCP and still work; gossip uses UDP. | Open UDP 7946 both ways. |
-| `Cluster: Retry join - attempting to rejoin` every 10 seconds, although all nodes are up | A peer in the list is gone for good, or the node's own address is in `peers`. | Fix `peers`, restart the node. |
-| `total_count` never goes above `local_count` | The cluster has not formed, the nodes have the same host name, or the two sessions use different protocols. | Check the leader lines; give each node its own host name and restart. |
+| `Cluster: Retry join - attempting to rejoin` every 10 seconds, although all nodes are up | A peer in the list is gone for good. | Fix `peers`, restart the node. |
+| `total_count` never goes above `local_count` | The cluster has not formed, or the two sessions use different protocols. | Check the leader lines. |
 | `max_connections_per_user` does nothing on a proxy | The cluster is off on that node. | Enable `[cluster]`; even a single proxy node needs it for this limit. |
 | A kick returns `503 Connection tracking not available (requires cluster mode)` | The node whose admin API you called runs no tracked listeners. | Call the admin API on a proxy node. |
 | Kicks or counts from one node are ignored by the others | Its clock is more than 5 minutes behind. | Fix NTP. |

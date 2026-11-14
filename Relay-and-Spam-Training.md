@@ -24,7 +24,7 @@ flowchart LR
 ```
 
 1. The backend that delivers the message writes the redirect or reply to a queue directory on its own disk.
-2. A worker on the same backend sends it to the relay. Messages from LMTP delivery go out right away; the worker also checks the queue every minute.
+2. A worker on the same backend sends it to the relay. New messages go out right away; the worker also checks the queue every minute.
 3. If the relay accepts, the files are removed.
 4. If the relay says "try later" or cannot be reached, the worker tries again later, waiting longer each time.
 5. If the relay refuses for good, or the attempts run out, the message moves to the failed directory. It stays there for 7 days, then is deleted.
@@ -51,11 +51,11 @@ Put this on every node that delivers mail (the backends with an `lmtp` or `http_
 Things to get right:
 
 - **The relay must accept mail from Sora without a password.** Sora has no SMTP AUTH: there is no user name or password setting. Allow the backends' IP addresses on the relay, or give Sora a client certificate (`smtp_tls_cert_file` and `smtp_tls_key_file`).
-- **Turn on certificate checking.** `smtp_tls_verify` is `false` unless you set it. With `true`, Sora checks the relay's certificate against the system's trusted roots and the host name in `smtp_host`.
+- **Set `smtp_tls` and `smtp_tls_verify` explicitly**, both `true` as above. With `smtp_tls_verify = true`, Sora checks the relay's certificate against the system's trusted roots and the host name in `smtp_host`.
 - **TLS takes two switches.** `smtp_tls = true` alone means TLS from the first byte (port 465 style). Add `smtp_use_starttls = true` for STARTTLS on port 587 or 25. With `smtp_tls = false`, the connection is plain text whatever `smtp_use_starttls` says.
 - **Set `smtp_helo_host`** to the backend's fully qualified name. Without it Sora uses the machine's hostname.
 - **The relay must allow foreign senders.** A redirected message keeps its original sender address; Sora does not rewrite it (no SRS). If the relay checks that senders belong to your domains, it will refuse redirects. If it does SRS, receivers will check SPF against your domain instead of the original sender's.
-- **Vacation replies come from the user's address,** so the relay must also accept your own domains as senders from the backends.
+- **Vacation replies have an empty envelope sender** (`<>`), so the relay must also accept null-sender mail from the backends.
 - **Sign outgoing mail on the relay** (DKIM), as you would for any other mail from your domains.
 
 ## Setting up an HTTP relay
@@ -92,7 +92,7 @@ Which answers are retried:
 
 ### When the relay is down
 
-Sora protects the relay with a **circuit breaker**. After 5 temporary failures in a row, it stops trying for 30 seconds and leaves the messages in the queue; these pauses do not use up attempts. Then it lets 3 test messages through: one success resumes normal sending, a failure pauses again. The failure count starts over every 10 seconds, so failures that each take longer than that (connections that hang until they time out) do not open the breaker; they are retried one by one instead.
+Sora protects the relay with a **circuit breaker**. After 5 temporary failures in a row, it stops trying for 30 seconds and leaves the messages in the queue; these pauses do not use up attempts. Then it lets 3 test messages through: one success resumes normal sending, a failure pauses again. Failures count however long each attempt took, so a relay whose connections hang until they time out opens the breaker too.
 
 ## Watching the queue
 
@@ -193,13 +193,11 @@ For each message, a `POST` with JSON:
 }
 ```
 
-Sora removes attachments before sending: it keeps the plain-text and HTML parts at the top level of the message. A message whose text sits deeper, such as the usual "text plus attachment" message, is sent with the placeholder body `[No text content - attachments stripped for spam training]`. Plan your training endpoint accordingly.
+Sora removes attachments before sending: it keeps the plain-text and HTML parts wherever they sit in the message, each with headers that describe its content as sent. A message with no text part is sent with the placeholder body `[No text content - attachments stripped for spam training]`.
 
 ### What happens on failure
 
-Reports are sent in the background; the user's `MOVE` never waits. A report that fails is logged as `Spam training submission failed` and dropped: there is no queue and no retry. A message whose body has not reached S3 yet is skipped. After 5 failures in a row, Sora stops sending for 30 seconds (a circuit breaker), then tries again.
-
-`max_message_size`, `max_attachment_size` and `async` appear in example configurations but have no effect.
+Reports go through a bounded queue served by a fixed number of background workers; the user's `MOVE` never waits, and moving many messages at once does not start one S3 download per message. A message larger than `max_message_size` (10 MB by default) is skipped before its body is downloaded. A report that fails is logged as `Spam training submission failed` and dropped: there is no retry. A message whose body has not reached S3 yet is skipped. After 5 failures in a row, Sora stops sending for 30 seconds (a circuit breaker), then tries again.
 
 ## Related pages
 

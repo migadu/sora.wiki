@@ -22,13 +22,13 @@ Scripts run on the **backend** that stores the message, once for each recipient,
 Two paths deliver mail and run Sieve:
 
 - **LMTP**, the protocol your mail transfer agent (Postfix, for example) uses to hand messages to Sora. This is the normal path. See [Postfix Delivery setup](Setup-Postfix-Delivery).
-- **The Admin API delivery endpoint**, for injecting a message over HTTP ([Admin API](Admin-API)). It runs only the user's script, not the built-in one described below, and `fileinto :create` does not create folders there.
+- **The Admin API delivery endpoint**, for injecting a message over HTTP ([Admin API](Admin-API)). It runs the built-in script and the user's script the same way as LMTP. A request that names a target mailbox skips Sieve.
 
 Before any script runs, Sora adds a `Received:` header and a `Delivered-To:` header (the account's primary address) to the message. Scripts can test both.
 
 ## The built-in script runs first
 
-Every LMTP delivery first runs a short script that is compiled into Sora. You cannot change it or turn it off.
+Every delivery first runs a short script that is compiled into Sora. You cannot change it or turn it off.
 
 ```sieve
 require "fileinto";
@@ -79,19 +79,19 @@ Not available: `include`, `environment`, `duplicate`, `enotify`, `spamtest`, `vi
 ## What each action does
 
 - **keep**: the message is stored (in INBOX, or wherever the built-in script put it).
-- **fileinto "Folder"**: stored in that folder. If the folder does not exist, the message goes to INBOX instead. With `:create`, the folder is created. With `:copy`, a copy also goes to INBOX.
+- **fileinto "Folder"**: stored in that folder. If the folder does not exist, the message goes to INBOX instead. With `:create`, a missing folder is created. With `:copy`, a copy also goes to INBOX.
 - **redirect "address"**: forwarded through the relay queue, and not stored unless `:copy` or `keep` asks for a copy. See [Redirect](#redirect).
 - **discard**: dropped silently.
 - **reject** and **ereject**: treated exactly like `discard`. Sora never sends a bounce, so these cannot be used to create backscatter.
 - **setflag / addflag / fileinto :flags**: flags and keywords on the stored message. A keyword that is not a valid IMAP keyword is dropped and logged.
 - **vacation**: see [Vacation](#vacation).
 
-A few things work differently from what users may expect:
+Good to know:
 
-- **Only the first `fileinto` counts.** A script that files one message into two folders stores it in the first one.
-- **`fileinto` wins over `redirect`.** If a script does both, the redirect is not sent.
-- **`mailboxexists` always answers true.** Sora does not check.
-- `fileinto :create` with the name of a shared folder creates a personal folder of that name. To file into a shared folder, use `fileinto` without `:create`; the user needs the insert right there ([Shared Mailboxes](Shared-Mailboxes)).
+- A script that files one message into several folders stores a copy in each.
+- `fileinto` and `redirect` combine: if a script does both, the message is filed and also forwarded.
+- `mailboxexists` is true only when the folder exists and the user may deliver into it.
+- To file into a shared folder, the user needs the insert right there ([Shared Mailboxes](Shared-Mailboxes)). `fileinto :create` with the name of an existing shared folder files into it, as without `:create`.
 
 ## When something goes wrong in a script
 
@@ -136,7 +136,7 @@ Sora sends a reply only when all of these hold:
 
 1. A relay is configured.
 2. The message is not a bounce and not automatic mail (same rules as for redirect: `Auto-Submitted`, `Precedence`, `List-Id`).
-3. The message is personal: one of the account's addresses (aliases and `+tag` forms count) is in its `To` or `Cc` header. Mail that reached the user only by `Bcc` or through a list gets no reply.
+3. The message is personal: one of the account's addresses (aliases and `+tag` forms count), or one of the script's `:addresses`, is in its `To`, `Cc`, `Bcc`, `Resent-To`, `Resent-Cc` or `Resent-Bcc` header. Mail that reached the user through a list gets no reply.
 4. This sender has not had the same reply in the last `:days` days (7 by default, between 1 and 365).
 5. The sender is not in the script's `:addresses` list.
 
@@ -147,11 +147,11 @@ Sora remembers each reply by account, sender and **reply identity**. The identit
 ### What the reply looks like
 
 - `From`: the `:from` address if it is one of the account's own addresses, otherwise the account's primary address. A `:from` the account does not own is ignored, so users cannot send replies as someone else.
-- `Subject`: the `:subject`, or `Automated reply`.
+- `Subject`: the `:subject`; without one, `Auto: ` followed by the original subject, or `Automated reply` when the original has no subject.
 - Headers that stop other auto-responders from answering: `Auto-Submitted: auto-replied`, `Precedence: bulk`, `X-Auto-Response-Suppress: All`.
 - `In-Reply-To` and `References`, so mail clients thread it with the original.
 - A `Message-ID` that ends in `@<this machine's hostname>`. Give each backend a fully qualified hostname; Sora warns at startup when it is not.
-- The envelope sender is the `From` address, and the reply goes to the original envelope sender.
+- The envelope sender is empty (`<>`), and the reply goes to the original envelope sender.
 
 With `:mime`, the text must be a full MIME part (headers, blank line, body). If it is not valid, no reply is sent.
 
@@ -160,7 +160,7 @@ With `:mime`, the text must be a full MIME part (headers, blank line, body). If 
 Check, in this order:
 
 1. Is a relay configured on the backend? Without `[relay]`, no reply is ever sent.
-2. Was the message personal? Mail to a list, or by `Bcc`, gets no reply.
+2. Was the message personal? Mail to a list gets no reply.
 3. Was it automatic mail (newsletters often carry `List-Id` or `Precedence: bulk`)?
 4. Did this sender get the same reply within `:days`?
 5. Is the reply stuck or failed in the relay queue? `sora-admin relay list --queue failed` on that backend.

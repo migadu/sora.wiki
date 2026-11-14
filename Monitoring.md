@@ -13,8 +13,7 @@ A few rules prevent wrong conclusions:
 - **Per node.** Counters and most gauges belong to the node that serves them. Use the `instance` label that Prometheus adds to tell nodes apart.
 - **Some gauges are cluster-wide.** These are read from the shared database, so every node reports the same number: `sora_accounts_total`, `sora_mailboxes_total`, `sora_fts_rows_total`, `sora_fts_queue_depth`, `sora_account_purges_pending`, `sora_account_purge_oldest_pending_seconds`, and `sora_queue_depth` for `queue_type="s3_upload_pending"` and `"s3_upload_failed"`. Use `max()` across nodes. `sum()` counts them once per node.
 - **Series appear on first use.** A counter such as `sora_proxy_pool_route_total{result="unknown_pool"}` does not exist until the first unknown pool. Rules like `increase(...) > 0` handle that.
-- **`hostname` is sometimes empty.** The health metrics always have `hostname=""`. Rely on `instance`.
-- **Some metrics are never updated**, for example `sora_proxy_backend_latency_seconds` and `sora_db_circuit_breaker_state`. The full list is in [docs/METRICS.md](https://github.com/migadu/sora/blob/main/docs/METRICS.md#320-metrics-that-are-never-updated). Do not alert on them.
+- **`hostname` is sometimes empty**, for example on the `userapi_proxy` connection metrics. Rely on `instance`.
 
 ## The questions and the metrics that answer them
 
@@ -72,7 +71,7 @@ A temporary S3 error does not count toward `max_attempts`. So when S3 refuses th
 
 | Metric | What to look at |
 |---|---|
-| `sora_authentication_attempts_total` | Logins by `result`. A jump in `failure` is password guessing or a broken password store. The `pop3` backend counts only failures, never `success`. |
+| `sora_authentication_attempts_total` | Logins by `result`. A jump in `failure` is password guessing or a broken password store. |
 | `sora_auth_rate_limiter_blocked_ips` | IPs blocked by the login rate limiter now. |
 | `sora_connection_timeouts_total` | Connections closed by a timeout, by `reason`. |
 
@@ -107,11 +106,11 @@ A check is **degraded** after one failure and **unhealthy** after three in a row
 
 Each failure is logged at WARN as `Health check failed`, with `check`, `error`, `status` and `consecutive_failures`. A status change logs `Health: Check status changed`.
 
-Proxies with a remote lookup also register a `remotelookup_http_<server name>` check. It is registered too late to ever run, so it always looks healthy and produces no metric. Watch `sora_remote_lookup_result_total` instead.
+Proxies with a remote lookup also run a `remotelookup_http_<server name>` check, which goes unhealthy when the lookup API is down.
 
 ### The health table, the admin API and sora-admin
 
-On nodes with a database, Sora also writes each check's status to the `health_status` table: on the first run and whenever the status changes, one row per component and node. The admin API and `sora-admin` read that table:
+On nodes with a database, Sora also keeps each check's current status in the `health_status` table, one row per component and node. The admin API and `sora-admin` read that table:
 
 ```sh
 curl -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/admin/health/overview
@@ -122,11 +121,7 @@ sora-admin --config /etc/sora/config.toml health status --component database --d
 
 `/admin/health/overview` returns `overall_status`, `component_count`, `healthy_count`, `degraded_count`, `unhealthy_count`, `unreachable_count` and `last_updated`. `overall_status` is `unhealthy` if any row is unhealthy, critical or not, and `unreachable` if there are no rows.
 
-Treat the table as an overview, not as the source for alerts:
-
-- It records changes, not heartbeats. A component that stays healthy is not written again.
-- The cleaner deletes rows not updated within `[cleanup] health_status_retention` (30 days by default). On a node that has run without a status change for longer, its rows disappear until it restarts or a status changes, and the overview can then report fewer components, or `unreachable`.
-- Rows of a node you removed stay until that retention passes.
+Treat the table as an overview, not as the source for alerts. Rows of a node you removed stay until `[cleanup] health_status_retention` (30 days by default) passes.
 
 The metrics are always current. Alert on them. See [Admin API](Admin-API) and [Admin Tool](Admin-Tool) for the commands and their output.
 
@@ -288,11 +283,5 @@ grep 'Health check failed' /var/log/sora/sora.log | tail
 | Symptom | Cause | Fix |
 |---|---|---|
 | A cluster-wide gauge looks too high in a dashboard | It was summed across nodes; every node reports the same value. | Use `max()`. |
-| The health overview says `unreachable` or counts few components, but the metrics are fine | The table records only changes, and rows older than `health_status_retention` are deleted. | Alert on `sora_component_health_status`. Raise `[cleanup] health_status_retention` if you use the overview. |
 | The health overview shows an unhealthy component on a host you removed | Its rows stay until the retention passes. | Check the per-host endpoint, or wait out the retention. |
-| `remotelookup_http_*` is always healthy | That check never runs. | Use `sora_remote_lookup_result_total`. |
-| The body cache hit ratio looks wrong on a node with proxies | The proxies' login lookups are counted in `sora_cache_operations_total` too. | Read the ratio only on nodes without proxies. |
-| `sora_lookup_cache_entries_total` jumps between values | Each server has its own lookup cache and they all write this one gauge. | Use it only as a rough size. |
-| POP3 shows failed logins but never a successful one | The `pop3` backend does not count successes. | Use `sora_authenticated_connections_current{protocol="pop3"}` or the proxy's counters. |
-| Many series with an `ip` label | `sora_auth_delay_*` add one series per client IP while the login rate limiter delays it, and keep it until Sora restarts. | Expected during attacks. If it hurts, drop these metrics at scrape time with a `metric_relabel_configs` rule (`source_labels: [__name__]`, `regex: sora_auth_delay_.*`, `action: drop`). |
 | No `sora_component_health_status` series right after a restart | The first check runs one interval after startup. | Wait a minute, or use `for:` in alerts. |

@@ -29,7 +29,7 @@ Know these four facts before you configure Postfix:
 
 1. **Sora accepts LMTP connections only from trusted networks.** These are the addresses in `[servers] trusted_networks`. When that list is empty, Sora's LMTP server accepts the private ranges and localhost instead (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Any other client gets `451 4.0.0 LMTP connections only allowed from trusted networks` in reply to `LHLO`.
 2. **One recipient per transaction.** Sora advertises `LIMITS RCPTMAX=1` and answers a second `RCPT TO` in the same transaction with `452 4.5.3 Maximum limit of 1 recipients reached`. Postfix would retry that recipient later; tell Postfix to send one recipient at a time instead.
-3. **Messages up to 50 MB by default.** A larger message is refused after `DATA` with `552 5.3.4 message size exceeds maximum allowed size of <n> bytes`. Sora's `LHLO` answer lists `SIZE` without a number, so Postfix cannot learn the limit in advance.
+3. **Messages up to 50 MB by default.** Sora's `LHLO` answer lists `SIZE` with the limit in bytes, so Postfix learns it in advance. A `MAIL FROM` that declares a larger `SIZE` is refused at once with `552 5.3.4`; a larger message sent without a declaration is refused after `DATA` with `552 5.3.4 message size exceeds maximum allowed size of <n> bytes`.
 4. **Internationalized addresses work.** Sora advertises `SMTPUTF8` and also accepts non-ASCII addresses from a client that does not use the parameter.
 
 Postfix's LMTP client sends neither XCLIENT nor a PROXY protocol header, and it does not need to: Sora records the Postfix host as the client in its `Received:` header, and Postfix's own `Received:` header above it names the original sender. Keep `proxy_protocol` **off** on the listener Postfix uses, or Sora waits for a header Postfix never sends.
@@ -50,9 +50,9 @@ max_message_size = "50mb"
 ```
 
 - `trusted_networks` takes single addresses and CIDR ranges. **List only the hosts that deliver mail or act as proxies**: the same list also lets those hosts set the client address over PROXY protocol and XCLIENT, and exempts them from login rate limits, on every server of this node. Once you set it, the private-range default no longer applies.
-- **Check every entry.** If one entry is not a valid address or range, Sora's LMTP server accepts no connection at all, and says so only in a debug-level log line (`failed to parse trusted networks`).
+- An entry that is not a valid address or range stops Sora at startup, with an error that names it.
 - `max_message_size` defaults to `50mb`. `0` also means 50 MB. A reload (`SIGHUP`) applies a new value; `trusted_networks` needs a restart.
-- Sora accepts up to 1000 LMTP connections at once by default (`max_connections`). There is no per-address limit for LMTP.
+- Sora accepts up to 1000 LMTP connections at once by default (`max_connections`).
 
 Restart Sora and check the log for `lmtp server listening` with `addr` `10.0.0.20:24`.
 
@@ -188,7 +188,7 @@ lmtp_destination_recipient_limit = 1
 
 Differences from talking to a backend directly:
 
-- **The proxy has no private-range default.** It accepts connections only from `[servers] trusted_networks`; with an empty list it accepts none. A refused client is disconnected before any greeting.
+- **The proxy checks `[servers] trusted_networks` on its own node.** List the Postfix host there. A refused client is disconnected before any greeting. An `lmtp_proxy` with an empty list is reported at startup.
 - **The backends must trust the proxy.** `remote_use_xclient = true` makes the proxy pass the real client's address and name to the backend over XCLIENT. The backend uses them only when the proxy's address is in its `trusted_networks`; otherwise its `Received:` header names the proxy.
 - **The proxy looks up each recipient** in the database (or through `remote_lookup`) before it picks a backend, so it needs `[database]` access unless every user is answered by the lookup service.
 - **Unknown recipients** get `550 5.1.1 User unknown`. When the proxy uses `remote_lookup` without falling back to the database, `user_not_found_response = "tempfail"` changes that to `450 4.1.1 User unknown (temporary failure)`. When the user is not in the proxy's database and no backend is healthy, the proxy answers `450 4.1.1` too, so mail is retried rather than bounced.
@@ -242,7 +242,7 @@ Differences from talking to a backend directly:
 | Client not in trusted networks | `451 4.0.0 LMTP connections only allowed from trusted networks` (to `LHLO`) | Defers and retries |
 | Backend in maintenance | `451 4.3.2 Server in maintenance, try again later` (to `MAIL FROM`) | Defers and retries |
 | Sender address not valid | `553 5.1.7 Invalid sender` | Bounces |
-| Recipient address not valid | `513 5.0.1 Invalid recipient` | Bounces |
+| Recipient address not valid | `553 5.1.3` | Bounces |
 | No such user (or the account is deleted) | `550 5.1.1 No such user here` | Bounces, or refuses during SMTP with step 3 |
 | Database unreachable during the user lookup | `451 4.4.3 Temporary failure, please try again later` | Defers and retries |
 | Second recipient in one transaction | `452 4.5.3 Maximum limit of 1 recipients reached` | Retries that recipient later |
@@ -261,8 +261,7 @@ A Sieve `reject` in a user's script is also answered `250`: Sora drops the messa
 | Symptom | Cause | Fix |
 |---|---|---|
 | Postfix logs `said: 451 4.0.0 LMTP connections only allowed from trusted networks (in reply to LHLO command)` | The Postfix host is not in `[servers] trusted_networks`, or the list is empty and Postfix is not on a private address. | Add the Postfix host's address and restart Sora. |
-| Every LMTP connection is refused, though the Postfix host is listed | One entry of `trusted_networks` is not a valid address or range, so Sora trusts none. | Fix the entry and restart. With `level = "debug"` the log shows `failed to parse trusted networks`. |
-| Postfix logs `lost connection ... while receiving the initial server greeting` from an `lmtp_proxy` | The proxy closes connections from hosts not in its `trusted_networks`; it has no private-range default. | Add the Postfix host to `trusted_networks` on the proxy node. |
+| Postfix logs `lost connection ... while receiving the initial server greeting` from an `lmtp_proxy` | The proxy closes connections from hosts not in its `trusted_networks`. | Add the Postfix host to `trusted_networks` on the proxy node. |
 | The same symptom from a backend | `proxy_protocol = true` on the LMTP listener: Sora waits for a PROXY header Postfix never sends. | Turn `proxy_protocol` off on the listener Postfix uses. |
 | Mail to several users of one domain is slow, and Postfix logs `452 4.5.3 Maximum limit of 1 recipients reached` | Postfix sends several recipients per transaction. | Set `lmtp_destination_recipient_limit = 1` (or `<service>_destination_recipient_limit = 1` for your own service). |
 | Large messages bounce with `552 5.3.4` | The message is above Sora's `max_message_size`. | Raise `max_message_size`, or lower Postfix's `message_size_limit` so Postfix refuses such mail during SMTP. |

@@ -48,16 +48,17 @@ sora --version
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin sora
 
 sudo install -d -o sora -g sora -m 0750 \
-  /var/spool/sora /var/spool/sora/uploads /var/cache/sora /var/log/sora
+  /var/spool/sora /var/spool/sora/uploads /var/cache/sora /var/lib/sora /var/log/sora
 sudo install -d -o root -g sora -m 0750 /etc/sora /etc/sora/tls
 ```
 
 - `/var/spool/sora/uploads` is the upload spool. Mail that Sora accepted waits here until it is in S3. It must survive reboots.
 - `/var/spool/sora/relay` is created by Sora for outgoing redirects and vacation replies.
 - `/var/cache/sora` holds the local cache of message bodies.
+- `/var/lib/sora` holds the local copy of Let's Encrypt certificates, if you use them; the systemd unit expects it to exist either way.
 - `/var/log/sora` is only used if you log to a file, but the systemd unit expects it to exist.
 
-The systemd unit makes the rest of the file system read-only for Sora, so every path Sora writes must be under these three directories.
+The systemd unit makes the rest of the file system read-only for Sora, so every path Sora writes must be under these directories.
 
 ### 3. Create the database
 
@@ -68,7 +69,7 @@ sudo -u postgres psql -c "CREATE ROLE sora LOGIN PASSWORD '<db-password>'"
 sudo -u postgres createdb -O sora sora
 ```
 
-Choose a password without `@`, `:`, `/`, `?`, `#` or `%`: Sora puts it into a connection URL as it is. Sora creates its tables and the `pg_trgm` and `btree_gin` extensions on its first start, as the owner of the database.
+Sora creates its tables and the `pg_trgm` and `btree_gin` extensions on its first start, as the owner of the database.
 
 If PostgreSQL runs elsewhere, create the same role and database there and allow the connection from this host.
 
@@ -216,7 +217,7 @@ How the pieces fit:
 - **`[tls]`** loads one certificate for every listener that says `tls = true`. A listener with `tls = true` and `tls_use_starttls = true` starts in plain text and offers STARTTLS; one with `tls = true` alone speaks TLS from the first byte. On a listener with TLS, Sora accepts passwords only once the connection is encrypted. [TLS configuration](Config-TLS) has the details.
 - **`[server.auth_rate_limit]`** belongs to the `[[server]]` block above it. `enabled = true` turns on login rate limiting with its default limits; it is off unless you enable it. See [Authentication and Limits configuration](Config-Authentication-and-Limits).
 - **LMTP** has no TLS and no passwords. It accepts connections from `127.0.0.1` and private networks as long as `[servers] trusted_networks` is empty. If you ever set `trusted_networks`, include `127.0.0.1/32`, or local delivery stops. See [Postfix Delivery setup](Setup-Postfix-Delivery).
-- **`[uploader] path` and `[local_cache] path`** point into the directories from step 2. Do not leave them out: their defaults are under `/tmp`, which systemd empties on every restart of this unit, and the spool holds mail that is not in S3 yet.
+- **`[uploader] path` and `[local_cache] path`** point into the directories from step 2. Do not leave them out: their defaults are under `/tmp`, which many systems clear at boot, and the spool holds mail that is not in S3 yet.
 - **`[relay]`** lets Sieve `redirect` and vacation replies leave the host. Postfix accepts them from `127.0.0.1` by default. Without `[relay]`, Sora cannot send either. See [Relay and Spam Training](Relay-and-Spam-Training).
 - **The metrics and admin API listeners** are on `127.0.0.1` only. The admin API refuses to start with a key shorter than 16 characters, and Sora with it. `[admin_cli]` is read only by `sora-admin`.
 - The command and session timeouts, connection limits, message size limits and the cleaner keep their defaults. [Configuration Overview](Configuration-Overview) explains every section.
@@ -244,7 +245,7 @@ It connects to nothing. It should end with `[OK] Configuration is valid!` and th
 sudo install -m 0644 dist/sora.service /etc/systemd/system/sora.service
 ```
 
-The unit runs `/usr/local/bin/sora --config /etc/sora/config.toml` as `sora`, lets it bind ports below 1024, and depends on `postgresql.service`. **If PostgreSQL runs on another host**, edit `/etc/systemd/system/sora.service` and remove `postgresql.service` from the `After=` and `Requires=` lines; otherwise systemd will not start Sora. [Running in Production](Running-in-Production#the-systemd-unit) explains the rest of the unit.
+The unit runs `/usr/local/bin/sora --config /etc/sora/config.toml` as `sora` and lets it bind ports below 1024. [Running in Production](Running-in-Production#the-systemd-unit) explains the rest of the unit.
 
 ### 8. Start Sora
 
@@ -345,8 +346,7 @@ Finally, set up a mail client for `alice@example.com` with IMAP on port 993 (SSL
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `systemctl start sora` fails with status `226/NAMESPACE` | A directory in the unit's `ReadWritePaths` (`/var/spool/sora`, `/var/cache/sora`, `/var/log/sora`) does not exist. | Create it (step 2). |
-| `Unit postgresql.service not found` | PostgreSQL runs on another host. | Remove `postgresql.service` from the unit (step 7), then `systemctl daemon-reload`. |
+| `systemctl start sora` fails with status `226/NAMESPACE` | A directory in the unit's `ReadWritePaths` (`/var/spool/sora`, `/var/cache/sora`, `/var/lib/sora`, `/var/log/sora`) does not exist. | Create it (step 2). |
 | `FATAL: operation 'initialize TLS manager' failed: ... permission denied` | The `sora` group cannot read the certificate or key. | Fix ownership and modes (step 4). |
 | `FATAL: operation 'server operation' failed: ... bind: permission denied` | Sora was started by hand as a normal user, without the unit's `CAP_NET_BIND_SERVICE`. | Start it with systemd. |
 | `Failed to create write pool for host`, then exit | Wrong database host, password or name, or `pg_hba.conf` does not allow this host. | Check `[database.write]` and PostgreSQL's log. |
@@ -356,7 +356,7 @@ Finally, set up a mail client for `alice@example.com` with IMAP on port 993 (SSL
 | `sora-admin connections list` says `admin_cli.addr not configured` | `[admin_cli]` is missing from the file you passed. | Add `[admin_cli]`. |
 | `sora-admin` says `Failed to load configuration file ... permission denied` | Your user cannot read the config file. | Run the command with `sudo`. |
 | Vacation replies and redirects are never sent | No `[relay]` section, or Postfix refuses the relay. | Add `[relay]`; `sudo sora-admin --config /etc/sora/config.toml relay stats` shows the queue. |
-| Mail lost after a restart, uploads failing | `[uploader] path` was left at its default under `/tmp`. | Set it as in step 5 before taking mail. |
+| Mail lost after a reboot, uploads failing | `[uploader] path` was left at its default under `/tmp`, which the reboot cleared. | Set it as in step 5 before taking mail. |
 
 ## Next steps
 

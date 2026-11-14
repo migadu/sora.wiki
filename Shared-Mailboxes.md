@@ -33,7 +33,7 @@ SELECT count(*), count(DISTINCT account_id) FROM mailboxes
    AND (LOWER(name) = 'shared' OR LOWER(name) LIKE 'shared/%');
 ```
 
-If there are many, choose another prefix, such as `Team/` or `#shared/`. Always end the prefix with `/`: without it, `Shared` would also match `SharedNotes`, and an empty prefix would make every new folder shared.
+If there are many, choose another prefix, such as `Team/` or `#shared/`. Only the root and the names under the prefix are in the namespace: with `Shared/`, a folder called `SharedNotes` stays personal.
 
 Turning sharing off later does not delete anything. Existing shared folders and their rights keep working for the users who have them; new folders under the prefix become ordinary personal folders.
 
@@ -144,7 +144,7 @@ Granting rights to `anyone` needs `allow_anyone_identifier = true`. It is off by
 - **A user without write rights sees the folder read-only.** When a user holds none of `i`, `e`, `s`, `t` and `w`, the folder opens read-only, and the client is told which flags it may change.
 - **Moving a message out** of a shared folder needs `t` and `e` on it, and `i` on the destination.
 - **Their own folder wins.** If a user has a personal folder with the same name as a shared one they can see, they see their own.
-- **Sieve can file into shared folders.** A user's filter can do `fileinto "Shared/Sales"` if the user has `i` there. Without it, the message goes to their INBOX. Do not use `:create` for shared folders: it creates a personal folder of that name. See [Sieve and Vacation](Sieve-and-Vacation).
+- **Sieve can file into shared folders.** A user's filter can do `fileinto "Shared/Sales"` if the user has `i` there. Without it, the message goes to their INBOX. With `:create`, an existing shared folder is filed into the same way. See [Sieve and Vacation](Sieve-and-Vacation).
 - **Search works** in shared folders for users with `r`.
 - **Spam training** reacts only to a folder named exactly `Junk`, not to `Shared/Junk`. See [Relay and Spam Training](Relay-and-Spam-Training).
 
@@ -157,4 +157,4 @@ Messages in a shared folder belong to the owner, whoever put them there. Their b
 - **Who creates shared folders?** Keep `allow_user_create = false` if you want to decide which shared folders exist, and create them with `sora-admin`.
 - **Which account owns them?** When an account is deleted and purged, the shared folders it owns go with it, messages included. Use a dedicated account per team or per domain, so that a person leaving does not take the folder with them.
 - **Do you want domain-wide sharing?** Leave `allow_anyone_identifier = false` unless you need it.
-- **Which prefix?** Check for existing folders first, and end it with `/`.
+- **Which prefix?** Check for existing folders first.

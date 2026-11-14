@@ -66,8 +66,7 @@ addr = "127.0.0.1:24"
 Notes on this file:
 
 - **No `[database.read]`.** Without it, reads go to the write database. Add it when you have read replicas: see [Database configuration](Config-Database).
-- **Do not leave the database at the built-in values.** If `[database.write]` ends up with exactly `hosts = ["localhost"]`, `user = "postgres"` and `name = "sora_mail_db"`, Sora treats it as "no database", whatever the port and password (that is how proxy-only nodes run). A backend then stops with `database is required for configured servers but not configured in [database.write] or [database.read]`. This file avoids it with `user = "sora"`; changing any one of the three works.
-- **Set the two paths.** `[uploader] path` holds new message bodies until they reach S3, and is their only copy until then. The defaults are under `/tmp/sora`, which many systems clear on reboot. The shipped systemd unit also gives Sora a private `/tmp` that is emptied on every restart, and lets it write only to `/var/spool/sora`, `/var/cache/sora` and `/var/log/sora`, which is why this file uses those. See [Storage configuration](Config-Storage).
+- **Set the two paths.** `[uploader] path` holds new message bodies until they reach S3, and is their only copy until then. The defaults are under `/tmp/sora`, which many systems clear on reboot. The shipped systemd unit lets Sora write only to `/var/spool/sora`, `/var/cache/sora`, `/var/lib/sora` and `/var/log/sora`, which is why this file uses the first two. See [Storage configuration](Config-Storage).
 - **No TLS here.** Without `tls = true`, the IMAP listener accepts passwords in plain text. That is fine on a private network behind a Sora proxy, but not on the internet. Sora warns at startup when a plaintext listener is on a public address. See [TLS configuration](Config-TLS).
 - **Everything else has defaults.** Message size limits, timeouts, cache size and so on. See the topic pages.
 
@@ -94,7 +93,7 @@ Each listener is one `[[server]]` block. Every block needs these three keys:
 | `name` | A name, unique in the file. Logs and metrics use it. |
 | `addr` | Listen address, such as `":993"` or `"10.0.0.5:143"`. |
 
-A block without one of the three is skipped silently. Check that the `Found configured servers` count is what you expect.
+A block without one of the three stops startup.
 
 The types:
 
@@ -144,8 +143,8 @@ session_memory_limit = "200mb"
 The server types decide what else runs on the node:
 
 - An `imap`, `pop3` or `lmtp` block makes the node a backend. It starts the S3 client, the local cache, the uploader, the cleaner and the search indexer, and it needs `[s3]` and a database.
-- Sora connects to the database only for those blocks, for `http_admin_api` and `http_user_api`, and for a proxy whose remote lookup has `lookup_local_users = true`. Run `managesieve` and proxies that check passwords in the database on a node that also has one of these.
-- A node with only proxies can run without `[database]` and `[s3]`. See [Proxy and Routing](Proxy-and-Routing).
+- Sora connects to the database for those blocks, for `managesieve`, `http_admin_api` and `http_user_api`, and for a proxy that checks passwords in the database (no remote lookup, or `lookup_local_users = true`). An `http_user_api` block also uses `[s3]`, to serve message bodies.
+- A node whose only servers are proxies with remote lookup can run without `[database]` and `[s3]`. See [Proxy and Routing](Proxy-and-Routing).
 
 ### Files with `[servers.imap]` tables
 
@@ -153,8 +152,8 @@ The server types decide what else runs on the node:
 
 ## Writing values
 
-- **Durations** are strings such as `"30s"`, `"5m"`, `"2h"` or `"1h30m"`. Most keys also take whole days, `"14d"`. A few take Go syntax only, without `d`: the `[server.lookup_cache]` times, the `[server.auth_rate_limit]` durations, `token_duration`, `proxy_protocol_timeout`, and `renew_before` and `sync_interval` in `[tls.letsencrypt]`. Use hours there (`"168h"`).
-- **Sizes** are strings such as `"512kb"`, `"25mb"`, `"1gb"`. Write them in lower case: `"25MB"` is rejected. A plain number is bytes. `"1.5gb"` and `"10m"` are rejected.
+- **Durations** are strings such as `"30s"`, `"5m"`, `"2h"` or `"1h30m"`, or whole days such as `"14d"`.
+- **Sizes** are strings such as `"512kb"`, `"25mb"`, `"1gb"`, in any case (`"25MB"` works too). A plain number is bytes. `"1.5gb"` and `"10m"` are rejected.
 - **Booleans** are `true` or `false`, unquoted.
 - **Networks** are CIDR blocks or single addresses: `["192.0.2.10/32", "10.0.0.7"]`.
 
@@ -164,7 +163,7 @@ A key you leave out keeps its default. The defaults are listed in [docs/CONFIGUR
 
 - A boolean you leave out is `false`, with a few documented exceptions such as `remote_health_checks`.
 - For many numbers, `0` means "use the default", not "off". The pages say where `0` means "no limit".
-- A table you write is used as written. For example, if you add `[server.lookup_cache]` to change one TTL, also write `enabled = true`, or the cache is off.
+- A table you write changes only the keys it names. For example, a `[server.lookup_cache]` table that sets one TTL keeps the cache on and the other keys at their defaults.
 
 ## Mistakes and how Sora reports them
 
@@ -174,6 +173,9 @@ A key you leave out keeps its default. The defaults are listed in [docs/CONFIGUR
 | Same key twice in one table | Warning; Sora uses the first one. |
 | Syntax error, wrong type, `yes` instead of `true` | Sora stops, with a hint. |
 | Unknown server `type` | Sora stops: `invalid server type '<type>', must be one of: ...` |
+| A `[[server]]` block without `type`, `name` or `addr` | Sora stops, for example with `server address is required`. |
+| An entry in `trusted_networks` that is not an address or a CIDR block | Sora stops and names the entry. |
+| `[relay] type` other than `smtp` or `http` | Sora stops: `unsupported [relay] type ...` |
 | `master_username` without `master_password` | Sora stops. An empty master password would let anyone log in as any user. |
 | Two blocks with the same `name` or `addr` | Sora stops. |
 | `proxy_protocol = true` with an empty `trusted_networks` | Sora stops. |
@@ -209,8 +211,8 @@ It parses the file and checks server types, master passwords and duplicate names
 Everything else needs a restart:
 
 - Any other key in a `[[server]]` block. Sora logs `Config reload: server settings changed but require restart to take effect` with the keys.
-- New, removed or renamed `[[server]]` blocks. They are not started or stopped.
-- Every global section. For `[logging] level`, `[cleanup]`, `[shared_mailboxes]`, `[sieve]`, `[backend_maintenance]`, `[metadata]` and `trusted_networks`, Sora logs that a restart is needed. For the others (`[database]`, `[s3]`, `[tls]`, `[cluster]`, `[[pool]]` and the rest), it says nothing.
+- New, removed or renamed `[[server]]` blocks. They are not started or stopped; Sora reports them.
+- Every global section. Sora logs that a restart is needed for each one that changed.
 
 If the new file does not parse, Sora logs `Config reload failed - keeping current config` and changes nothing. The signals and the shutdown order are described in [OPERATIONS.md](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md).
 
@@ -243,19 +245,6 @@ If the new file does not parse, Sora logs `Config reload failed - keeping curren
 | `[[server]]` HTTP APIs | `http_admin_api`, `http_user_api`, `user_api_proxy` | [HTTP APIs configuration](Config-HTTP-APIs) |
 | `[[server]]` metrics | `metrics` | [Logging and Metrics configuration](Config-Logging-and-Metrics#metrics-server) |
 | `[server.limits]`, `[server.timeouts]`, `[server.auth_rate_limit]` | Per-server limits, timeouts and login rate limits | [Authentication and Limits configuration](Config-Authentication-and-Limits), [Protocol Servers configuration](Config-Protocol-Servers) |
-
-## Settings that have no effect
-
-Sora accepts these keys without a warning but does not act on them. Leave them out of new files:
-
-- `[cluster.rate_limit_sync]` `enabled`, `sync_blocks`, `sync_failure_counts`. Login rate limits are counted per node, not shared across the cluster.
-- `[cluster.affinity] enabled`. Cluster-wide affinity is on whenever the cluster is.
-- `[local_cache] warmup_interval`. A user's cache is warmed at most once every 24 hours.
-- `[spam_training] async`. Training is always sent in the background.
-- `scheduler_shard_count` in `[server.timeouts]`. Use `[timeout_scheduler] shard_count`.
-- `proxy_protocol` and `proxy_protocol_timeout` on the four mail proxies and on `http_admin_api`. These servers read no PROXY header. `proxy_protocol = true` there still needs a non-empty `trusted_networks`.
-- `remote_tls_ca_file` in a `[[server]]` block of any proxy except `pop3_proxy`. Set it on a `[[pool]]` instead.
-- `supported_extensions` on a `managesieve` backend, which uses `[sieve] enabled_extensions`.
 
 ## Before you go to production
 

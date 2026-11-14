@@ -76,11 +76,10 @@ What a node needs follows from its listeners:
 | The node runs | It needs |
 |---|---|
 | `imap`, `pop3` or `lmtp` | PostgreSQL, S3, and a local disk for the upload staging directory and the cache. It also runs the storage jobs. |
-| `http_admin_api` or `http_user_api` | PostgreSQL. |
-| A proxy with `lookup_local_users = true` in its remote lookup | PostgreSQL. |
-| Other proxies, or `metrics` | Neither. |
-
-Run `managesieve` on a node that also runs one of the servers above: on its own, the node does not connect to the database.
+| `managesieve` or `http_admin_api` | PostgreSQL. |
+| `http_user_api` | PostgreSQL, and S3 to serve message bodies. |
+| A proxy that checks passwords in the database (no remote lookup, or `lookup_local_users = true` in its remote lookup) | PostgreSQL. |
+| Proxies that use remote lookup, or `metrics` | Neither. |
 
 ## Where your data lives
 
@@ -91,7 +90,7 @@ Run `managesieve` on a node that also runs one of the servers above: on its own,
 | Bodies that are not in S3 yet | The local disk of the node that accepted them (`[uploader] path`) |
 | Recently used bodies | Each node's local cache (`[local_cache] path`) |
 | Outgoing redirects and vacation replies | A disk queue (`[relay.queue] path`) |
-| Login rate limits | Memory of each node, not shared between nodes |
+| Login rate limits | Memory |
 | Per-user connection counts on proxies, routing affinity | Memory, shared between nodes by the gossip cluster |
 
 Two places hold data you cannot get back if you lose them: PostgreSQL and the bucket. The staging directory holds the only copy of mail that has not reached S3 yet, usually for a few seconds. The cache can always be rebuilt. See [Mail Storage](Mail-Storage#what-to-back-up).

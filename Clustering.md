@@ -18,7 +18,7 @@ You need it as soon as you want one of these:
 |---|---|
 | `max_connections_per_user` or `max_connections_per_user_per_ip` on an IMAP, POP3 or ManageSieve proxy | A proxy only counts per-user connections in cluster mode. Without the cluster the two keys do nothing on a proxy, even on a single proxy node. |
 | To kick a user's proxy sessions (`sora-admin connections kick`, or the admin API) | A kick reaches proxy sessions only through the cluster's connection tracking. |
-| `enable_affinity = true` on a proxy, so a user keeps landing on the same backend | The affinity store only exists in cluster mode. |
+| `enable_affinity = true` on a proxy, so a user keeps landing on the same backend | The affinity store only exists in cluster mode, with `[cluster.affinity] enabled = true`. |
 | Several nodes that get certificates from Let's Encrypt | Without the cluster every node orders and renews every certificate on its own. |
 
 A single proxy node can be a cluster of one. Set `enabled = true` with no `peers`; the node is then its own leader.
@@ -51,16 +51,17 @@ The admin API can end a user's sessions, and it drops a user's cached logins whe
 
 1. The node that handles the request applies it to its own proxy listeners.
 2. It sends the event straight to every other node over TCP, and also queues it for gossip in case a node was unreachable.
-3. Every node applies it to its listeners of the same protocol: a kick closes the user's sessions and drops the user's entries from the proxy's lookup cache; a password change only drops those entries, so the next login is looked up again. The proxies' persistent auth cache is not touched; see [Proxy and Routing](Proxy-and-Routing).
+3. Every node applies it to its listeners of the same protocol: a kick closes the user's sessions and drops the user's entries from the proxy's lookup cache; a password change drops the user's entries from the lookup cache and the persistent auth cache, so the next login is checked again.
 
-So call the admin API on a node that runs the proxy listeners. If the node you call has no connection tracking at all, the kick fails with `503 Connection tracking not available (requires cluster mode)`. Backend servers do not share kicks: a kick closes backend sessions only on the node that handled it. Closing a proxy session closes its backend connection too.
+A password change, a removed credential or a deleted account made through the admin API or `sora-admin` takes effect on every node, whichever node or tool makes it. For a kick, call the admin API on a node that runs the proxy listeners. If the node you call has no connection tracking at all, the kick fails with `503 Connection tracking not available (requires cluster mode)`. Backend servers do not share kicks: a kick closes backend sessions only on the node that handled it. Closing a proxy session closes its backend connection too.
 
 ### Backend affinity
 
-Affinity remembers which backend a user was last sent to, per protocol, so the next connection goes to the same backend. The IMAP, POP3, ManageSieve and LMTP proxies use it only with `enable_affinity = true` in their `[[server]]` block; the User API proxy uses it whenever the cluster is on. How it fits into routing is explained on [Proxy and Routing](Proxy-and-Routing).
+Affinity remembers which backend a user was last sent to, per protocol, so the next connection goes to the same backend. The proxies use it only with `enable_affinity = true` in their `[[server]]` block. How it fits into routing is explained on [Proxy and Routing](Proxy-and-Routing).
 
 The cluster shares the affinity store:
 
+- The store runs on a node when the cluster is on and `[cluster.affinity] enabled = true`.
 - Every change is gossiped to all nodes. The newest assignment wins.
 - An entry lives for `[cluster.affinity] ttl`, 24 hours by default.
 - There is no full-state swap for affinity. A node that joins later only learns new assignments, unless you give it `[cluster.affinity] cache_path`, a local SQLite file it saves entries to and reloads at startup.
@@ -75,11 +76,10 @@ Many things are not shared. Knowing which saves surprises:
 
 | Thing | Where it lives |
 |---|---|
-| Authentication rate limits (failure counts, delays, blocked IPs) | Each listener on each node, separately. An attacker who spreads attempts over several nodes meets each node's limits on its own. The `[cluster.rate_limit_sync]` keys exist but nothing reads them. See [Authentication](Authentication). |
-| `max_connections` and `max_connections_per_ip` | Each listener on each node. |
+| `max_connections` | Each listener on each node. |
 | Per-user limits on backends | Each backend server. |
 | Proxy lookup cache | Each proxy server, in memory. The cluster only tells it to drop a user's entries. |
-| Proxy auth cache (`[auth_cache]`) | A SQLite file on each proxy node. The cluster does not touch it. |
+| Proxy auth cache (`[auth_cache]`) | A SQLite file on each proxy node. |
 | Backend health | Each proxy checks its backends itself. |
 | Backend maintenance mode | PostgreSQL, polled by every proxy. See [Proxy and Routing](Proxy-and-Routing). |
 | Certificates | The Let's Encrypt S3 bucket, and a local copy on each node. |
@@ -97,13 +97,13 @@ Nothing except Let's Encrypt cares which node leads. That has one trap: if your 
 
 ## How nodes find each other
 
-Each node listens on one IPv4 address and port (`addr`, default port 7946) and tells the others to reach it there. That is why `addr` must be the node's real private IPv4 address: `0.0.0.0`, `localhost`, host names and IPv6 addresses all stop startup.
+Each node listens on one IP address and port (`addr`, default port 7946) and tells the others to reach it there. That is why `addr` must be the node's real private IP address, IPv4 or IPv6: `0.0.0.0`, `::`, `localhost` and host names all stop startup.
 
-At startup the node contacts the nodes in `peers`. Reaching one live member is enough to learn about all of them. If none answers, the node starts anyway and retries every 10 seconds until it has seen all its peers.
+At startup the node contacts the nodes in `peers`. Reaching one live member is enough to learn about all of them. If none answers, the node starts anyway and retries every 10 seconds. For as long as it runs, it keeps re-joining the peers in its list that are not members, so a node that comes back, or the other side of a healed network split, rejoins without a restart.
 
 Open the gossip port between the cluster nodes on **both TCP and UDP**. UDP carries the gossip and the health probes; TCP carries joins, the 30-second full-state swap, and kicks. Nothing else needs to reach it.
 
-Node names (`node_id`, default the host name) must be unique. The connection tracking also tells nodes apart by **host name**, so every node needs its own host name too.
+Node names (`node_id`, default the host name) must be unique.
 
 ## Encryption
 
@@ -121,7 +121,7 @@ A node with a different key cannot join. Sora takes only one key, so changing it
 
 **A node restarts.** It joins through `peers`, gets connection counts at the next full-state swap (within about 30 seconds), and only new affinity entries unless `cache_path` is set.
 
-**The network splits.** Each side sees only its own nodes and picks its own leader. Proxies keep working; after 5 minutes each side stops counting the other side's connections. Once the network is back, memberlist only keeps trying to reach the lost nodes for about 30 seconds, and Sora retries its `peers` only at startup. A split that lasted longer may leave two clusters: if the nodes still name different leaders, restart the nodes on one side.
+**The network splits.** Each side sees only its own nodes and picks its own leader. Proxies keep working; after 5 minutes each side stops counting the other side's connections. Once the network is back, the nodes re-join the peers in their lists, and the two sides become one cluster with one leader again.
 
 **Clocks drift.** Every message carries the sender's time, and receivers ignore messages more than 5 minutes old. A node whose clock is more than 5 minutes behind has its kicks, counts and affinity changes ignored. Run NTP on every node.
 

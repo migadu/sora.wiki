@@ -50,8 +50,6 @@ CREATE ROLE sora LOGIN PASSWORD 'sora-try-out';
 CREATE DATABASE sora OWNER sora;
 ```
 
-Use your own names, as here. Do not use the user `postgres` with a database called `sora_mail_db` on `localhost`: Sora reads exactly those three values as "no database configured" and refuses to start (see [Common problems](#common-problems)).
-
 ### 3. Start MinIO and create the bucket
 
 ```sh
@@ -241,7 +239,7 @@ You have seen the message come back over IMAP. Two more checks show the storage 
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Sora exits with `invalid configuration - database configuration: database is required for configured servers but not configured in [database.write] or [database.read]` | `[database.write]` is missing, or holds exactly `hosts = ["localhost"]`, `user = "postgres"` and `name = "sora_mail_db"`. Sora treats that exact triple as "not configured", whatever the port and password. | Use the config above, or at least another `user` or `name`. |
+| Sora exits with `invalid configuration - database configuration: database is required for configured servers but not configured in [database.write] or [database.read]` | `[database.write]` is missing. | Add it, as in the config above. |
 | Sora logs `Failed to create write pool for host` and exits | PostgreSQL is not reachable, or the user, password or database is wrong. | `docker ps` should list `sora-pg`. If another PostgreSQL already uses port 5432, publish the container on `127.0.0.1:5433:5432` and set `port = 5433`. |
 | `sora-admin accounts create` fails with `relation "..." does not exist` | The database has no tables yet. | Start Sora once (step 6), or run `./sora-admin --config config.toml migrate up`. |
 | Sora exits with `address already in use` | Another program uses port 1143 or 2424. | Change `addr` in that `[[server]]` block. |

@@ -12,7 +12,7 @@ sora-admin --config /etc/sora/config.toml migrate version
 
 It prints `Current migration version` and whether the version is "dirty" (a migration stopped half-way, see [A migration that failed](#a-migration-that-failed)). It is a plain read and safe while Sora runs.
 
-`sora-admin migrate` connects to the first host in `[database.write] hosts`, on the `port` in that section. Set `port` explicitly there, and write the host without a port, or `sora-admin` builds a wrong address. (`sora` itself does not have this limit.)
+`sora-admin migrate` connects through `[database.write]`, with the same host and port rules as `sora`.
 
 ## Who applies migrations
 
@@ -51,7 +51,7 @@ Its help asks you to stop Sora before `up`, `down` or `force`. Use it when you w
 5. **Restart:** `sudo systemctl restart sora`. Sora stops gracefully, starts with the new binary, applies the migrations, and only then opens its listeners. Clients are disconnected during the restart and reconnect.
 6. **Check** the result ([After the upgrade](#after-the-upgrade)).
 
-While the migrations run, the server answers nobody. Most migrations take seconds. One that builds an index on a large `messages` table can take much longer; Sora logs `Database: migrations are still actively running... please wait` every 30 seconds until it is done. Do not stop it then, and do not send a reload: until the listeners are up, SIGHUP ends the process.
+While the migrations run, the server answers nobody. Most migrations take seconds. One that builds an index on a large `messages` table can take much longer; Sora logs `Database: migrations are still actively running... please wait` every 30 seconds until it is done. Do not stop it then.
 
 ## Upgrading several nodes
 

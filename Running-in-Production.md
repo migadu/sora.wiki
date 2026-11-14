@@ -22,27 +22,25 @@ sudo systemctl enable --now sora
 What it does, and what you may need to change:
 
 - **Runs `/usr/local/bin/sora --config /etc/sora/config.toml` as user and group `sora`.** Create that user. The config file holds passwords, so make it `root:sora`, mode `0640`. Certificate and key files must be readable by the `sora` group too.
-- **Depends on `postgresql.service`** (`After=` and `Requires=`). That is right when PostgreSQL runs on the same host. If it does not, remove `postgresql.service` from both lines in your copy of the unit, or systemd refuses to start Sora. A drop-in cannot remove a dependency.
-- **Makes the file system read-only** (`ProtectSystem=strict`), except `/var/spool/sora`, `/var/cache/sora` and `/var/log/sora` (`ReadWritePaths=`). All three must exist, or the unit fails with status `226/NAMESPACE`. Every path Sora writes must be inside them; see [Files on local disk](#files-on-local-disk).
-- **Gives Sora a private `/tmp`** (`PrivateTmp=true`), which systemd empties every time the service stops. Several of Sora's default paths are under `/tmp/sora`. Set them explicitly, or a restart loses mail that was not in S3 yet.
+- **Makes the file system read-only** (`ProtectSystem=strict`), except `/var/spool/sora`, `/var/cache/sora`, `/var/lib/sora` and `/var/log/sora` (`ReadWritePaths=`). All four must exist, or the unit fails with status `226/NAMESPACE`. Every path Sora writes must be inside them; see [Files on local disk](#files-on-local-disk).
 - **Lets the `sora` user bind ports below 1024** (`AmbientCapabilities=CAP_NET_BIND_SERVICE`), such as 143, 993 and 995.
 - **Raises the open file limit** to 65536. Each client connection is a file descriptor.
 - **Restarts on failure** after 5 seconds. A database that comes up late is retried. A config error repeats until you fix it, so watch the journal after a change.
 - **Stops with SIGTERM** and gives Sora 30 seconds before SIGKILL (`TimeoutStopSec=30`). Sora needs less; see [Stopping and restarting](#stopping-and-restarting).
 - **Reloads with SIGHUP** (`ExecReload`): `systemctl reload sora`.
 
-To add something without editing the unit, use a drop-in: `sudo systemctl edit sora`. For example, with Let's Encrypt, Sora keeps a local copy of its certificates in `/var/lib/sora/certs` by default, which the unit does not let it write. Either set `[tls.letsencrypt] fallback_dir` to a directory under `/var/cache/sora`, or allow the directory:
+To add something without editing the unit, use a drop-in: `sudo systemctl edit sora`. For example, to let Sora write to one more directory:
 
 ```ini
 [Service]
-ReadWritePaths=/var/lib/sora
+ReadWritePaths=/srv/sora
 ```
 
 ## FreeBSD
 
 `dist/sora.rc` is an rc.d script. It reads `sora_enable`, `sora_user` and `sora_group` (both `sora`), `sora_config` (default `/usr/local/etc/sora/config.toml`), `sora_logdir` (`/var/log/sora`) and `sora_spooldir` (`/var/spool/sora`), creates the two directories, and sends SIGHUP on `service sora reload`.
 
-The script starts `/usr/local/bin/sora` directly and expects a pid file at `/var/run/sora.pid`. Sora neither detaches from the terminal nor writes a pid file, so run it under `daemon(8)`, which does both. Set `[logging] output` to a file in `sora_logdir`, since there is no journal to catch standard error.
+The script runs Sora under `daemon(8)`, which detaches it and writes the pid file `/var/run/sora.pid`, so `service sora start`, `stop`, `status` and `reload` work as usual. Set `[logging] output` to a file in `sora_logdir`, since there is no journal to catch standard error.
 
 ## Starting, reloading, stopping
 
@@ -70,9 +68,7 @@ It connects to nothing. It runs most, but not all, of the checks Sora runs at st
 
 Settings that apply on reload are all in `[[server]]` blocks: mostly timeouts, session memory limits and master SASL credentials, plus `max_message_size` for LMTP, the API keys and allowed hosts of the admin API, and the JWT secret of the user API. They reach new connections and logins; open sessions keep their old settings. A server logs what it applied, for example `IMAP config reloaded name=imaps updated=[command_timeout]`.
 
-Everything else needs a restart: the listeners themselves (a new `[[server]]` block is not started, a removed one keeps running), TLS certificates, the database, S3, the cluster, pools, logging, the cache and the uploader. For many of these Sora logs `... requires restart to take effect`; for some it says nothing. The complete lists are in [OPERATIONS.md, SIGHUP](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#sighup) and [Configuration Overview](Configuration-Overview).
-
-Do not send a reload while Sora is still starting (for example during a long migration). Until its listeners are up, SIGHUP ends the process.
+Everything else needs a restart: the listeners themselves (a new `[[server]]` block is not started, a removed one keeps running), TLS certificates, the database, S3, the cluster, pools, logging, the cache and the uploader. Sora logs `... requires restart to take effect` for each of them that changed. The complete lists are in [OPERATIONS.md, SIGHUP](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#sighup) and [Configuration Overview](Configuration-Overview).
 
 ### Stopping and restarting
 
@@ -231,7 +227,6 @@ Configuration:
 
 - `sora-admin --config ... config validate` passes without warnings about unknown keys.
 - `[uploader] path` and `[local_cache] path` point at durable directories the service may write, not `/tmp`.
-- The database user and name are your own (not exactly `postgres`/`sora_mail_db` on `localhost`), and the password has no `@ : / ? # %`.
 - Every client-facing listener has `tls = true`. Passwords then travel only over TLS.
 - `auth_rate_limit` is enabled on client-facing listeners ([Authentication and Limits configuration](Config-Authentication-and-Limits)).
 - LMTP, the admin API and the metrics endpoint listen on loopback or a private address.
@@ -242,7 +237,7 @@ Configuration:
 
 Service:
 
-- The systemd unit's directories exist, and its PostgreSQL dependency matches where the database runs.
+- The systemd unit's directories exist.
 - The log goes somewhere that is kept and rotated.
 - Certificate renewal is automated, with a restart for certificate files.
 

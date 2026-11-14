@@ -20,7 +20,7 @@ You need:
 
 You do not need a C compiler: Sora and all its dependencies are pure Go.
 
-If you use Nix, the repository has a `flake.nix` with Go, PostgreSQL, Garage, `golangci-lint` and `delve`. Run `nix develop`, or let `direnv` load it (`.envrc` contains `use flake`). Its shell hook also tries to set up PostgreSQL and Garage data directories; if that part does not work for you, follow the steps below for those two.
+If you use Nix, the repository has a `flake.nix` with Go, PostgreSQL, Garage, `golangci-lint` and `delve`. Run `nix develop`, or let `direnv` load it (`.envrc` contains `use flake`). Its shell hook also initialises a PostgreSQL data directory under the checkout, sets the `PG*` variables, defines `start_postgres` and `stop_postgres` helpers, and sets up Garage.
 
 ## Steps
 
@@ -59,8 +59,6 @@ createdb -h localhost -U postgres sora_test_db
 ```
 
 `sora_dev` is for your dev server. `sora_test_db` is the one the tests use. You do not create any tables: Sora runs its migrations when it starts, and the tests migrate their database when they connect.
-
-Do not name the dev database `sora_mail_db`, even though that is Sora's built-in default. Sora treats a `[database.write]` (or `[database.read]`) that is exactly `hosts = ["localhost"]`, `user = "postgres"` and `name = "sora_mail_db"` as "left at the defaults, no database wanted", whatever the port or password, and removes it at startup. With an IMAP, POP3 or LMTP server in the file, `sora` then refuses to start (see [Common problems](#common-problems)). Any other database name or user avoids this.
 
 Some tests create more databases for themselves (`sora_test_db_migrations`, `sora_test_db_uploader`, `sora_test_db_admin`). That is why the role needs permission to create databases.
 
@@ -229,7 +227,7 @@ go build ./...
 | `role "postgres" does not exist` | Your PostgreSQL's superuser has another name, often your login name. | `createuser -h localhost -s postgres` |
 | `password authentication failed for user "postgres"` | `pg_hba.conf` asks for a password. | Use `trust` for `127.0.0.1/32` and `::1/128` on your dev machine, then reload PostgreSQL. |
 | `database "sora_dev" does not exist` | Step 3 was skipped. | `createdb -h localhost -U postgres sora_dev` |
-| The server stops with `database is required for configured servers but not configured in [database.write] or [database.read]` | There is no database section, or it is exactly `hosts = ["localhost"]`, `user = "postgres"`, `name = "sora_mail_db"`, which Sora removes at startup as "unchanged defaults". | Use another database name (such as `sora_dev`) or another user. |
+| The server stops with `database is required for configured servers but not configured in [database.write] or [database.read]` | There is no `[database.write]` section. | Add one, as in step 5. |
 | The server stops with `missing required S3 credentials for mail services (IMAP, LMTP, POP3)` | `[s3] access_key`, `secret_key` or `bucket` is empty. | Fill in the `[s3]` section. |
 | The server stops with `S3 endpoint not specified` | `[s3] endpoint` is empty. | Set it, for example `localhost:9000`. |
 | Logins work, but APPEND or delivery fail and the log shows upload errors | The bucket does not exist, or `disable_tls` does not match your S3 server. | Create the bucket. Use `disable_tls = true` for a plain `http` endpoint. |

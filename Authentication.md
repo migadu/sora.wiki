@@ -77,7 +77,7 @@ bcrypt_cost = 12
 
 When a user logs in and their bcrypt hash has a different cost, Sora rehashes the password at the configured cost in the background. This happens for logins checked against PostgreSQL, on backends and proxies. It does not happen for SHA-512 hashes, master logins, logins answered by a cache or a remote lookup, or User API logins.
 
-`sora-admin` does not read `bcrypt_cost` and always writes cost 12. With a different `bcrypt_cost`, the server rehashes those passwords at the user's next login.
+`sora-admin` reads the same `bcrypt_cost` and writes new passwords at that cost.
 
 ## Master users
 
@@ -112,7 +112,7 @@ master_sasl_password = "another-long-random-secret"
 master_sasl_allowed_networks = ["10.20.0.5", "10.20.0.6"]
 ```
 
-`master_sasl_allowed_networks` limits master SASL logins to those source addresses. Sora checks the real TCP peer, which nobody can fake with a PROXY header or forwarded address, so list your proxy hosts. When it is empty, any host that knows the secret can use it, and Sora warns at startup. On POP3 the same list also limits the master username form.
+`master_sasl_allowed_networks` limits master SASL logins to those source addresses. Sora checks the real TCP peer, which nobody can fake with a PROXY header or forwarded address, so list your proxy hosts. When it is empty, any host that knows the secret can use it, and Sora warns at startup.
 
 Good to know:
 
@@ -146,7 +146,7 @@ Every failed login is counted twice:
 - **Tier 1, per IP and login name.** After 5 failures of one name from one IP, that name is blocked from that IP for 15 minutes. Other people behind the same IP, such as an office gateway, can still log in.
 - **Tier 2, per IP.** After 50 failures from one IP, whatever the names, the whole IP is blocked for 30 minutes. This catches one address trying many accounts.
 
-A count is forgotten after a quiet period without failures: 10 minutes for Tier 1, 30 minutes for Tier 2. A successful login from an IP clears that IP's counts and lifts its block.
+A count is forgotten after a quiet period without failures: 10 minutes for Tier 1, 30 minutes for Tier 2. A successful login from an IP clears that IP's counts. While an IP is blocked, every login from it is refused, even one a cache could answer.
 
 The name in the count is the cleaned-up address, so `User@Example.com` and `user+x@example.com` count as `user@example.com`. Sora also counts failures per name across all IPs, for statistics only. It never blocks by name alone, because then anyone could lock out any user.
 
@@ -184,9 +184,9 @@ exempt_networks = ["10.20.0.30/32"]
 
 Without `exempt_networks`, the hosts in `[servers] trusted_networks` are exempt. `exempt_networks = []` exempts nobody.
 
-### It is per node
+### Scope
 
-Each server block keeps its own counts in memory on its own node. Failures on IMAP do not count on POP3, nodes do not share counts even in a [cluster](Clustering), and a restart forgets everything. The `[cluster.rate_limit_sync]` section is accepted but has no effect.
+Each server block keeps its own counts in memory. Failures on IMAP do not count on POP3, and a restart forgets everything.
 
 To see current blocks on a node:
 
@@ -205,15 +205,15 @@ The full table of settings is on [Authentication and Limits configuration](Confi
 
 ## Password changes and caches
 
-Sora caches recent logins to spare the database. After a password change, the old password can work for a short while:
+Sora caches recent logins to spare the database. Until a cached entry is dropped, it can answer a login for this long:
 
-| Cache | Old password may still work |
+| Cache | An entry can answer for |
 |---|---|
 | Backend login cache | up to 30 seconds |
 | Proxy login cache | up to 5 minutes (`positive_ttl`) |
-| Proxy auth cache (`[auth_cache]`, SQLite on disk) | until the entry is 24 hours old (`max_age`), or until the user logs in through that node with the new password |
+| Proxy auth cache (`[auth_cache]`, SQLite on disk) | until the entry is 24 hours old (`max_age`), or until the user logs in through that node with a different password |
 
-A change made through the [Admin API](Admin-API) drops the account's entries in the in-memory caches, on all nodes when the cluster is on. A change with `sora-admin` writes to PostgreSQL directly, so the caches catch up when their entries expire. Nothing drops entries in the SQLite auth cache; lower its `max_age` if that matters to you. See [Proxy and Routing](Proxy-and-Routing).
+A password change, a removed address or a deleted account made through the [Admin API](Admin-API) or [`sora-admin`](Admin-Tool) takes effect at once across the cluster, whichever node or tool makes it: Sora drops the account's entries from all of these caches, and from the User API's login cache, on every node. See [Proxy and Routing](Proxy-and-Routing).
 
 ## Watching logins
 
@@ -240,9 +240,6 @@ The backend refused the proxy's master SASL login. Check that both sides have th
 
 **An account moved from Dovecot cannot log in.**
 Its hash may use a scheme Sora does not support, such as `{SHA512-CRYPT}`. The log shows `Database: unknown password hash scheme`. Set a new password, or import a bcrypt or SSHA512 hash.
-
-**Users see "wrong password" while the database is down.**
-On the backends, a database error during login is answered like a wrong password and counted by the rate limiter (except timeouts on IMAP and POP3, which get a temporary-failure reply). Fix the database first; blocks it caused end on their own.
 
 **The old password still works after a change.**
 See [Password changes and caches](#password-changes-and-caches).

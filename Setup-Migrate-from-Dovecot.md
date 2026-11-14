@@ -110,7 +110,7 @@ sora-admin --config /etc/sora/migrate.toml import maildir \
 - `--dovecot` reads `dovecot-keywords`, `subscriptions` and `dovecot-uidlist`, and keeps UIDs.
 - `--sieve` is the user's active script. With Pigeonhole's defaults that is `~/.dovecot.sieve`, a symlink into `~/sieve/`. A missing file is ignored.
 
-The dry run lists every message as `IMPORT` or `SKIP` per folder and ends with a summary. It does not upload or insert messages, but it does make some changes: it writes `sora-maildir.db`, creates Sora's default folders (`INBOX`, `Sent`, `Drafts`, `Archive`, `Junk`, `Trash`), records the subscriptions, and creates the folders that have a `dovecot-uidlist` with Dovecot's UIDVALIDITY. All of these are what the real import would do anyway.
+The dry run lists every message as `IMPORT` or `SKIP` per folder and ends with a summary. It changes nothing in the account: it uploads nothing and creates no messages, folders or subscriptions. It only writes `sora-maildir.db` into the maildir.
 
 Look at the folder names in the output. Dovecot folder names are mapped like this: `.Work.2024` becomes `Work/2024`, modified UTF-7 such as `R&AOk-pertoire` becomes `Répertoire`, and the folders named `Sent Items`, `Sent Mail`, `Deleted Items`, `Deleted`, `Spam` and `Archives` (and the like) become Sora's `Sent`, `Trash`, `Junk` and `Archive`. The full list is in [IMPORT_EXPORT.md](https://github.com/migadu/sora/blob/main/docs/IMPORT_EXPORT.md#3-the-maildir-layout-sora-reads).
 
@@ -161,14 +161,6 @@ sora-admin --config /etc/sora/migrate.toml sieve list --email anna@example.com
 sora-admin --config /etc/sora/migrate.toml verify s3 --email anna@example.com
 ```
 
-Fix the subscriptions. Dovecot's `subscriptions` file separates the parts of a nested folder name with a tab, and the importer reads each part as its own name: a subscription to `Work/2024` arrives as `Work` and `2024`. Names are also not mapped, so `Sent Items` stays `Sent Items` while the folder becomes `Sent`. Correct them:
-
-```sh
-sora-admin --config /etc/sora/migrate.toml mailbox unsubscribe --email anna@example.com --mailbox "2024"
-sora-admin --config /etc/sora/migrate.toml mailbox subscribe --email anna@example.com --mailbox "Work/2024"
-sora-admin --config /etc/sora/migrate.toml mailbox subscribe --email anna@example.com --mailbox "Sent"
-```
-
 If the user had other Sieve scripts in `~/sieve/`, add them with `sieve put` (they stay inactive).
 
 ## Step 6: Catch-up passes
@@ -199,7 +191,7 @@ Do this per user, per domain, or all at once:
      --maildir-path /var/vmail/example.com/anna/Maildir --dovecot --incremental --cleanup-db
    ```
 
-   `--cleanup-db` removes the `sora-maildir.db` file at the end.
+   `--cleanup-db` removes the `sora-maildir.db` file once the pass completes without errors. After a failed or interrupted pass the file stays, so you can run the same command again.
 4. **Deliver to Sora.** Point the MTA's LMTP transport at Sora and release the held mail. See [Postfix Delivery setup](Setup-Postfix-Delivery).
 5. **Move the clients.** Point the IMAP, POP3 and ManageSieve host names, or your load balancer, at Sora.
 
@@ -207,7 +199,7 @@ Do the final pass before Sora receives any mail for the user. Sora gives new mai
 
 ## Step 8: After the cut-over
 
-Do not run the importer again for users who are working on Sora. A later pass would bring back messages they have deleted in Sora since, and Dovecot messages could clash with UIDs Sora has handed out. Keep the old maildirs read-only for a while in case you need to look something up, then remove them.
+Do not run the importer again for users who are working on Sora: Dovecot messages could clash with UIDs Sora has handed out. Keep the old maildirs read-only for a while in case you need to look something up, then remove them.
 
 ## Check that it works
 
@@ -244,9 +236,5 @@ The `SELECT` answer should show `[UIDVALIDITY ...]` with the same number, and an
 | `zstd-compressed maildir file is not supported` | Dovecot compressed with zstd (or lz4). | Decompress those files, then run again with `--incremental`. |
 | `preserved UID already in use in the target mailbox` | Sora already used that UID, usually for mail delivered after cut-over. | Import those files without `--dovecot` and `--preserve-uids` so they get new UIDs; list them with `--paths-file` and use `--incremental`. |
 | Log line `Mailbox not empty and UIDVALIDITY mismatch` | The folder already had messages in Sora before the import. | Its messages get new UIDs and clients resynchronise that folder. Import before Sora receives mail. |
-| Tags missing on INBOX messages | Imported without `--dovecot`, so INBOX's `dovecot-keywords` was not read. | Import with `--dovecot`. |
-| Wrong or missing subscriptions | Nested names and special folders are not translated. | Fix them as in step 5. |
 | Sieve script `imported-invalid`, inactive | The script does not compile with Sora's enabled extensions. | Fix it with `sora-admin sieve put` or over ManageSieve and activate it. See [Sieve and Vacation](Sieve-and-Vacation). |
-| `verify hash` or `verify s3 --deep` reports imported messages as corrupt | The importer stores SHA-256 content hashes, the checks expect BLAKE3. | Use plain `verify s3`, which only checks that objects exist. |
 | Logins fail for some users | Their Dovecot hash scheme is not one Sora checks. | Set a new password with `accounts update --password`. |
-| Deleted messages reappear | The importer ran again after the user deleted them in Sora. | Stop importing users who are live on Sora. |

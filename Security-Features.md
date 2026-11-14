@@ -45,7 +45,7 @@ Before STARTTLS such a port advertises `LOGINDISABLED` (IMAP), leaves out `USER`
 If a listener on a public address allows plaintext logins, Sora warns at startup:
 
 ```
-plaintext authentication is allowed without TLS on a publicly reachable address; configure TLS or set insecure_auth=false
+plaintext authentication is allowed without TLS on a publicly reachable address; ...
 ```
 
 On a `tls = false` listener, only TLS fixes this. Certificates and Let's Encrypt are on [TLS configuration](Config-TLS) and [Let's Encrypt setup](Setup-Lets-Encrypt).
@@ -70,7 +70,7 @@ What the list does:
 | Per-IP connection limit | These hosts do not count against `max_connections_per_ip`. |
 | Rate limiting | These hosts are exempt, unless `auth_rate_limit.exempt_networks` is set. |
 | LMTP backend | Only these hosts may deliver. **If the list is empty**, the LMTP backend accepts localhost and the private ranges instead. |
-| LMTP proxy | Only these hosts may deliver. **If the list is empty, nobody can.** |
+| LMTP proxy | Only these hosts may deliver. An LMTP proxy with an empty list is reported at startup. |
 
 The list is read at startup. After a change, restart Sora; a reload only logs a warning.
 
@@ -85,7 +85,7 @@ proxy_protocol = true
 proxy_protocol_timeout = "5s"
 ```
 
-Then every connection must come from a trusted host and start with a PROXY header within 5 seconds, or Sora closes it. Sora refuses to start if `proxy_protocol` is on and `trusted_networks` is empty. It works on the `imap`, `pop3`, `managesieve` and `lmtp` backends and on the User API. The mail proxies (`imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `lmtp_proxy`) do not read PROXY headers, so put them where they see the client's own address.
+Then every connection must come from a trusted host and start with a PROXY header within 5 seconds, or Sora closes it. Sora refuses to start if `proxy_protocol` is on and `trusted_networks` is empty. It works on the `imap`, `pop3`, `managesieve` and `lmtp` backends, on the mail proxies (`imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `lmtp_proxy`), and on the Admin API, the User API and the User API proxy.
 
 ## Connection limits
 
@@ -98,7 +98,7 @@ Then every connection must come from a trusted host and start with a PROXY heade
 
 A connection over the total or per-IP limit is closed before any greeting, without a reason. This is on purpose: it does not tell a flooder where the limit is.
 
-The per-user limits are where they matter most on proxies. There they count across the cluster and need [cluster mode](Clustering); without it they are not enforced. On the IMAP backend they count per listener and the client gets `NO [LIMIT] Maximum connections reached`; the POP3 and ManageSieve backends only log them. Behind proxies, a backend sees the proxy's address, so set the per-user limits on the proxies.
+The per-user limits are where they matter most on proxies. There they count across the cluster and need [cluster mode](Clustering); without it they are not enforced. On the backends they count per listener: the IMAP backend answers `NO [LIMIT] Maximum connections reached`, and the POP3 and ManageSieve backends refuse the login with a temporary error.
 
 Trusted hosts do not count against the per-IP limit, and a listener with `proxy_protocol = true` does not apply it.
 
@@ -121,14 +121,14 @@ min_bytes_per_minute = 512
 
 - **Idle timeout** (`command_timeout`): closes a connection that has been silent this long. Defaults: IMAP 30 minutes, POP3 10 minutes, ManageSieve 3 minutes. IMAP clients in IDLE are safe: the server sends `* OK Still here` every 2 minutes.
 - **Session length** (`absolute_session_timeout`): closes any connection after this long. Default 24 hours (LMTP proxy: 5 minutes). `0` turns it off.
-- **Before login** (`auth_idle_timeout`): how long a client may sit idle before it logs in. Default 2 minutes. The IMAP backend's own library allows only 30 seconds per command before login.
+- **Before login** (`auth_idle_timeout`): how long a client may sit idle before it logs in. Default 2 minutes.
 - **Slow clients** (`min_bytes_per_minute`): a "slowloris" attacker holds connections open by sending a command one byte at a time. With this set, a connection that, for two minutes in a row, sends a few bytes but never completes a command is closed. Clients that poll with a small command every few seconds are not affected. It is off by default; `512` is a good value for public listeners.
 
 The client gets a goodbye before the close, such as `* BYE [UNAVAILABLE] Idle timeout, please reconnect` on IMAP. Watch `sora_connection_timeouts_total`, labelled with the reason (`idle`, `session_max`, `slow_throughput`).
 
 On POP3 and ManageSieve backends, `command_timeout = "0"` does not turn the idle timeout off; the protocol library's own default (10 or 30 minutes) applies. On IMAP, values of 35 minutes or more are capped at 35 by the IMAP library, and Sora warns at startup.
 
-LMTP backends use fixed limits: 5 minutes to read from the client and 2 minutes to write.
+LMTP backends close a connection that sends nothing for 5 minutes, counted per read, so a long message transfer is not cut off. Each write may take 2 minutes.
 
 Expensive commands also have a hard time limit each, such as 30 seconds for a `SEARCH`; see [Protocol Support](Protocol-Support).
 
@@ -155,7 +155,7 @@ Besides the rate limiter, some listeners close a connection that fails too often
 | `max_message_size` | LMTP | `50mb` | `552 5.3.4 message size exceeds maximum allowed size of ... bytes` |
 | `max_script_size` | ManageSieve | `16kb` | `NO (QUOTA/MAXSIZE)` |
 
-`0` does not mean "no limit" for `append_limit` or `max_message_size`: it gives the default. Write sizes in lower case (`25mb`); `25MB` does not parse.
+`0` does not mean "no limit" for `append_limit` or `max_message_size`: it gives the default. Size units are not case-sensitive: `25MB` is the same as `25mb`.
 
 ## Search limits
 
@@ -195,18 +195,17 @@ Bodies in S3 are then AES-256-GCM ciphertext. The copies on the node's disk (wai
 
 | Protection | Scope |
 |---|---|
-| Login rate limits and blocks | each listener on each node; never shared |
-| `max_connections`, `max_connections_per_ip` | each listener on each node |
+| `max_connections`; `max_connections_per_ip` on backends | each listener on each node |
 | Per-user limits on proxies | the whole cluster |
 | Per-user limits on backends | each listener |
 | Search rate limit | each IMAP listener on each node |
 | Timeouts, memory and error limits | each connection |
 
-An attacker who spreads attempts over several nodes meets each node's limits separately. See [Clustering](Clustering).
+See [Clustering](Clustering).
 
 ## Startup warnings to look for
 
-After each configuration change, read the startup log. Sora refuses to start for the worst mistakes (PROXY protocol without trusted networks, a master username without a password, weak API secrets) and warns about these:
+After each configuration change, read the startup log. Sora refuses to start for the worst mistakes (PROXY protocol without trusted networks, a malformed `trusted_networks` entry, a master username without a password, weak API secrets) and warns about these:
 
 - `plaintext authentication is allowed without TLS on a publicly reachable address; ...`
 - `metrics endpoint is served without access control on a publicly reachable address; ...`
@@ -218,7 +217,7 @@ After each configuration change, read the startup log. Sora refuses to start for
 
 1. Give every listener that clients reach `tls = true`, and keep `insecure_auth = false`.
 2. Keep backend, LMTP and Admin API ports reachable only from your own hosts.
-3. Set `trusted_networks` to your proxies and balancers only. Every node with an LMTP proxy needs it.
+3. Set `trusted_networks` to your proxies and balancers only. Set it on every node with an LMTP proxy too.
 4. Turn on `auth_rate_limit` where clients log in.
 5. Set `master_sasl_allowed_networks` on backends to your proxy addresses.
 6. Set `max_connections` and `max_connections_per_ip` on public listeners; set per-user limits on the proxies.

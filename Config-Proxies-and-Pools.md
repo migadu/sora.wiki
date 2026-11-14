@@ -1,6 +1,6 @@
 This page lists the configuration of Sora's proxies: the `[[server]]` keys of the `imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `lmtp_proxy` and `user_api_proxy` types, the `[server.remote_lookup]` and `[server.lookup_cache]` tables inside them, the top-level `[[pool]]` blocks, `[auth_cache]` and `[backend_maintenance]`. It is for operators writing the config of a proxy node. [Proxy and Routing](Proxy-and-Routing) explains how the pieces work together, and the full reference is [PROXY.md](https://github.com/migadu/sora/blob/main/docs/PROXY.md).
 
-Durations are written as strings like `"30s"`, `"5m"`, `"24h"`. Most keys also accept `d` for days (`"7d"`); the `[server.lookup_cache]` keys do not.
+Durations are written as strings like `"30s"`, `"5m"`, `"24h"`, or as whole days (`"7d"`).
 
 ## A minimal proxy
 
@@ -32,7 +32,7 @@ The backends must be set up to trust the proxy. That is on the backend side: see
 
 ## Proxy server keys
 
-These go in a `[[server]]` block whose `type` ends in `_proxy`. A block without `type`, `name` and `addr` is not started.
+These go in a `[[server]]` block whose `type` ends in `_proxy`. Every block needs `type`, `name` and `addr`.
 
 ### Backends and routing
 
@@ -40,7 +40,7 @@ These go in a `[[server]]` block whose `type` ends in `_proxy`. A block without 
 |---|---|---|---|
 | `remote_addrs` | list | none | The backends: `"host:port"`, `"host"`, `"10.0.0.21"`, `"[2001:db8::21]:143"`. Required unless the file has `[[pool]]` blocks; forbidden when it has them. |
 | `remote_port` | integer | none | Port for backends written without one. Required when `[[pool]]` backends have no port. |
-| `enable_affinity` | bool | `false` | Use the cluster's affinity map when picking a backend. Has no effect without `[cluster]`. Not used by `user_api_proxy`, which uses affinity whenever the cluster is on. |
+| `enable_affinity` | bool | `false` | Use the cluster's affinity map when picking a backend. Has no effect without `[cluster]` and `[cluster.affinity] enabled = true`. |
 | `remote_health_checks` | bool | `true` | Mark a backend unhealthy after 3 failed connections in a row, and skip it for a minute. `false` treats every backend as healthy. |
 | `remote_dns_refresh` | duration | `"5m"` | How often backend hostnames are re-resolved. `"0"` keeps the startup addresses. |
 | `connect_timeout` | duration | `"30s"` | Limit for one connection to a backend, including TLS. Also limits reading the backend greeting and the proxy's own backend login. A login may try up to 3 backends. |
@@ -59,10 +59,10 @@ These keys say how the proxy speaks to backends listed in `remote_addrs`. With `
 | `remote_tls` | bool | `false` | Use TLS to the backends. |
 | `remote_tls_use_starttls` | bool | `false` | Connect in plaintext and upgrade with STARTTLS (IMAP, LMTP, ManageSieve) or STLS (POP3) after the greeting. Needs `remote_tls = true`. Not for `user_api_proxy`, which uses TLS from the start. |
 | `remote_tls_verify` | bool | **`false`** | Check the backend's certificate. Off unless you set it here; in `[[pool]]` and `[server.remote_lookup]` it is on by default. |
-| `remote_tls_ca_file` | path | system roots | CA certificates (PEM) to check backends against. **Only `pop3_proxy` reads this key** on a `[[server]]` block. For the other proxies, use pools with `remote_tls_ca_file`. |
+| `remote_tls_ca_file` | path | system roots | CA certificates (PEM) to check backends against. |
 | `remote_use_proxy_protocol` | bool | `false` | Send the client's address in a PROXY protocol v2 header. |
 | `remote_use_id_command` | bool | `false` | IMAP: send the client's address in an `ID` command. |
-| `remote_use_xclient` | bool | `false` | POP3 and LMTP: send the client's address in `XCLIENT`. Sora logs a misleading warning when it is set on a POP3 proxy; it is used. |
+| `remote_use_xclient` | bool | `false` | POP3 and LMTP: send the client's address in `XCLIENT`. |
 | `remote_use_utf8` | bool | `false` | POP3: advertise `UTF8` and `LANG` before login, and pass a client's `UTF8` on to the backend. Turn on only if every backend is Sora: some Outlook versions abort a download when a backend rejects `UTF8`. |
 
 Advice: on a private network you trust, plaintext backend connections are common. Across networks you do not control, set `remote_tls = true` and `remote_tls_verify = true`.
@@ -74,10 +74,10 @@ These keys work as on backend servers; [Protocol Servers configuration](Config-P
 | Key | Default |
 |---|---|
 | `tls`, `tls_cert_file`, `tls_key_file`, `tls_use_starttls`, `tls_default_domain` | off |
-| `tls_verify` | `false`. With certificate files, `true` makes the listener demand a client certificate, which mail clients do not send. Leave it off. |
+| `tls_verify` | `false`. `true` makes the listener demand a client certificate, which mail clients do not send. Leave it off. |
 | `insecure_auth` | `false`; plaintext logins are allowed anyway on a listener without TLS |
 | `auth_idle_timeout` | `"2m"` before login (LMTP: before the first recipient) |
-| `timeouts.command_timeout` | IMAP `"30m"`, POP3 `"10m"`, ManageSieve `"3m"`, LMTP `"2m"` |
+| `timeouts.command_timeout` | IMAP `"30m"`, POP3 `"10m"`, ManageSieve `"3m"` |
 | `timeouts.absolute_session_timeout` | `"24h"`, LMTP `"5m"` |
 | `timeouts.min_bytes_per_minute` | `0` (off) |
 | `max_connections`, `max_connections_per_ip` | `0` (unlimited) |
@@ -88,13 +88,13 @@ These keys work as on backend servers; [Protocol Servers configuration](Config-P
 | `max_message_size` | LMTP: `"50mb"` |
 | `debug` | `false` |
 
-`proxy_protocol` and `proxy_protocol_timeout`, which accept a PROXY header from a load balancer in front of the proxy, are read **only by `user_api_proxy`**. The IMAP, POP3, ManageSieve and LMTP proxies are started without them; do not put a load balancer that sends PROXY headers in front of them.
+`proxy_protocol` and `proxy_protocol_timeout` accept a PROXY header from a load balancer in front of the proxy. The load balancer's address must be in `[servers] trusted_networks`.
 
-The LMTP proxy accepts connections only from addresses in `[servers] trusted_networks`. The list is empty by default, which means the LMTP proxy accepts nothing until you add your MTA.
+The LMTP proxy accepts connections only from addresses in `[servers] trusted_networks`: add your MTA there.
 
 ### User API proxy
 
-`user_api_proxy` reads only some of the keys above: `addr`, `remote_addrs`, `remote_port`, `remote_tls`, `remote_tls_verify`, `remote_use_proxy_protocol`, `remote_health_checks`, `remote_dns_refresh`, `connect_timeout`, `max_connections`, `max_connections_per_ip`, `proxy_protocol`, `proxy_protocol_timeout`, `tls`, `tls_cert_file`, `tls_key_file`, `tls_verify`, `tls_default_domain`, `remote_lookup` and `lookup_cache`, plus `jwt_secret`, which it needs to start. [HTTP APIs configuration](Config-HTTP-APIs) covers it.
+`user_api_proxy` reads only some of the keys above: `addr`, `remote_addrs`, `remote_port`, `enable_affinity`, `remote_tls`, `remote_tls_verify`, `remote_tls_ca_file`, `remote_use_proxy_protocol`, `remote_health_checks`, `remote_dns_refresh`, `connect_timeout`, `max_connections`, `max_connections_per_ip`, `proxy_protocol`, `proxy_protocol_timeout`, `tls`, `tls_cert_file`, `tls_key_file`, `tls_verify`, `tls_default_domain`, `remote_lookup` and `lookup_cache`, plus `jwt_secret`, which it needs to start. [HTTP APIs configuration](Config-HTTP-APIs) covers it.
 
 ## `[server.remote_lookup]`
 
@@ -116,13 +116,13 @@ timeout = "5s"
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `enabled` | bool | `false` | Use the API. |
-| `url` | string | none | Required. `$email` is replaced by the URL-encoded address; `$ip` by the client IP on the IMAP proxy only (other proxies leave `$ip` as it is). Must be `https://` unless the host is `localhost` or loopback. |
+| `url` | string | none | Required. `$email` is replaced by the URL-encoded address; `$ip` by the client's IP address (the address from the PROXY header when the proxy accepts PROXY protocol). Must be `https://` unless the host is `localhost` or loopback. |
 | `auth_token` | string | none | Sent as `Authorization: Bearer <token>`. |
 | `timeout` | duration | `"5s"` | Limit for the whole request, connecting included. |
-| `lookup_local_users` | bool | `false` | When the API answers 404 (or a 3xx it does not follow), check the user in PostgreSQL. Also makes a proxy-only node connect to PostgreSQL. |
+| `lookup_local_users` | bool | `false` | When the API answers 404 (or a 3xx, since redirects are not followed), check the user in PostgreSQL. Also makes a proxy-only node connect to PostgreSQL. |
 | `user_not_found_response` | string | `"reject"` | LMTP only: `"reject"` answers `550 5.1.1`, `"tempfail"` answers `450 4.1.1` for a recipient the API does not know (when `lookup_local_users` is off). |
 | `restrict_to_pool` | bool | `false` | Refuse a `server` answer that is not one of this proxy's backends. Use it when the API could be tampered with. |
-| `remote_port` | integer | none | Port for a `server` answer without one. Without it, **143** is used for every protocol, so set it on POP3, ManageSieve and LMTP proxies whose API answers bare hosts. |
+| `remote_port` | integer | none | Port for a `server` answer without one. Without it, the proxy uses a port of its own protocol: the proxy block's `remote_port`, or the protocol's standard port. |
 | `remote_tls` | bool | `false` | TLS to a pinned `server`. |
 | `remote_tls_use_starttls` | bool | `false` | STARTTLS to a pinned `server`. Needs `remote_tls`. |
 | `remote_tls_verify` | bool | `true` | Check a pinned `server`'s certificate. |
@@ -180,15 +180,13 @@ negative_ttl = "1m"
 | `enabled` | see below | Turn the cache on. |
 | `positive_ttl` | `"5m"` | How long a successful login is remembered. Also how long a route change in your API takes to reach a user who keeps logging in. |
 | `negative_ttl` | `"1m"` | How long a failed login is remembered. |
-| `max_size` | `50000` without the table, `10000` with it | Entries per proxy server. The oldest is dropped when full. |
+| `max_size` | `50000` | Entries per proxy server. The oldest is dropped when full. |
 | `cleanup_interval` | `"5m"` | How often expired entries are removed. |
 | `positive_revalidation_window` | `"30s"` | A different password on a successful entry younger than this is refused without a check; older, it is checked. |
 
-**Watch the default.** Without the table, the IMAP, POP3, ManageSieve and LMTP proxies run the cache with the defaults. As soon as the table is there, the cache is on only with `enabled = true`: a table that only changes `positive_ttl` turns it off. The User API proxy's cache is off unless the table says `enabled = true`.
+**The default.** The IMAP, POP3, ManageSieve and LMTP proxies run the cache with the defaults. A table changes only the keys it sets: a table that only changes `positive_ttl` keeps the cache on. The User API proxy's cache is off unless the table says `enabled = true`.
 
-These durations use plain Go syntax: `"90s"`, `"5m"`, `"2h"`, not `"1d"`.
-
-When to change it: lower `positive_ttl` if password changes and API route changes must apply sooner; raise it to spare a slow API.
+When to change it: lower `positive_ttl` if password and route changes made in your API must apply sooner; raise it to spare a slow API.
 
 ## `[[pool]]`
 
@@ -256,11 +254,9 @@ max_age = "12h"
 | `purge_unused` | duration | `"168h"` | Entries not used for this long are deleted. |
 | `cleanup_interval` | duration | `"1h"` | How often old entries are deleted. |
 
-A value that does not parse is replaced, with a warning, by `168h`, `720h` and `1h` respectively.
-
 The file holds password hashes; Sora gives it mode `0600`. A corrupt file is deleted and recreated. If it cannot be opened for another reason (permissions, read-only disk), Sora logs `AuthCache: Failed to initialize - continuing without auth cache` and runs without it.
 
-**Password changes.** The cache keeps accepting a user's old password until the entry is older than `max_age`; it only notices a change when the client sends a password that does not match. Choose `max_age` with that in mind.
+**Password changes.** A password change, credential removal or account deletion made through the Admin API or `sora-admin` removes the account's entries on every node, so the old credentials stop working at the proxies at once.
 
 ## `[backend_maintenance]`
 
@@ -283,7 +279,7 @@ Set it on both proxy nodes (`poll_interval`, `kick_rate`) and backend nodes (`re
 
 ## `[cluster.affinity]`
 
-Affinity and its cache file are configured under `[cluster]`; see [Cluster configuration](Config-Cluster). Two facts that matter for proxies: affinity works whenever `[cluster]` is enabled (the `enabled` key of `[cluster.affinity]` is not read), and a proxy uses it only with `enable_affinity = true` in its block.
+Affinity and its cache file are configured under `[cluster]`; see [Cluster configuration](Config-Cluster). Two facts that matter for proxies: affinity needs `[cluster]` with `[cluster.affinity] enabled = true`, and a proxy uses it only with `enable_affinity = true` in its block.
 
 ## Backend side
 

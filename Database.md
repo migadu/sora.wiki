@@ -23,8 +23,6 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE EXTENSION IF NOT EXISTS btree_gin;
 ```
 
-Use only letters, digits and `- . _ ~` in the user name and password. Sora builds a connection URL without escaping, so characters such as `/ ? # % [ ] ^ \` or a space break the connection. A password from `openssl rand -hex 32` is safe.
-
 Every node that serves the same users connects to the same database: backends, API servers, and proxies that look up local users. A proxy that only routes needs no database.
 
 ## Connecting Sora
@@ -47,23 +45,13 @@ password = "change-me"
 name = "sora_mail_db"
 ```
 
-Leave out `[database.read]` if you have no replicas. Two rules catch people out:
-
-- `[database.read]` inherits nothing from `[database.write]`. Repeat the user, password and name.
-- An endpoint with `hosts = ["localhost"]`, `user = "postgres"` and `name = "sora_mail_db"` counts as "no database". If your test database really is that, write `hosts = ["127.0.0.1"]`.
+Leave out `[database.read]` if you have no replicas. One rule catches people out: `[database.read]` inherits nothing from `[database.write]`. Repeat the user, password and name.
 
 Every key is on [Database configuration](Config-Database).
 
 ## How many connections Sora opens
 
-Each Sora process keeps **two** connection pools for every host in `hosts`: one for writes and one for reads. Both use that endpoint's `max_connections` and `min_idle_connections`. So per Sora process:
-
-| Setup | Most connections | Idle connections kept |
-|---|---|---|
-| One write host, no replicas, defaults | 200 to the primary | 10 |
-| Plus one replica, defaults | 200 more to the replica | 20 more |
-
-The pools only grow as load needs, but PostgreSQL (or PgBouncer) must be able to take the upper limit of every process together, plus `sora-admin` runs. For example, four backend nodes with the defaults and no replicas can open up to 800 connections to the primary. Lower `max_connections` on the endpoints, or put PgBouncer in front, to stay within your server's `max_connections`.
+Each Sora process keeps its own connection pools for every host in `hosts`, sized by that endpoint's `max_connections` and `min_idle_connections`. The pools only grow as load needs, but PostgreSQL (or PgBouncer) must be able to take the upper limit of every process together, plus `sora-admin` runs. Lower `max_connections` on the endpoints, or put PgBouncer in front, to stay within your server's `max_connections`.
 
 ## Read replicas
 
@@ -76,10 +64,7 @@ Replicas lag a little behind the primary. Sora hides that where it matters:
 
 Other sessions may see a new message, folder or flag change only after the replica has caught up.
 
-With several hosts in one endpoint, Sora uses one host at a time and switches to the next when a health check (every 30 seconds) fails. It does not spread load across hosts. Two cases to know:
-
-- If **no** replica can be reached when Sora starts, it reads from the primary until a replica comes back.
-- If your only replica fails **while Sora runs**, reads fail until it is back. Sora does not move reads to the primary at runtime. Remove `[database.read]` and restart if the replica will be gone for long.
+With several hosts in one endpoint, Sora uses one host at a time and switches to the next when a health check (every 30 seconds) fails. It does not spread load across hosts. If **no** replica can be reached, at startup or while Sora runs, it reads from the primary until a replica comes back.
 
 ## When the database has problems
 
@@ -105,9 +90,7 @@ In transaction mode:
 1. **Turn on prepared statement support.** Sora's driver prepares statements. Use PgBouncer 1.21 or later and set `max_prepared_statements` above zero, or you get errors like `prepared statement ... does not exist`.
 2. **Allow long idle transactions.** Some of Sora's transactions stay open on purpose while they hold a lock across an S3 call, and run a statement at least once a minute. Keep PostgreSQL's `idle_in_transaction_session_timeout` and PgBouncer's `idle_transaction_timeout` well above a minute, or off.
 3. **Size the pool.** These hold a server connection while they run: the cleanup cycle (two connections, on one node), an account purge (one per node), each IMAP COPY into a folder owned by another account, and migrations (two). Give Sora's user at least 2 connections plus headroom for normal traffic. A pool sized only for short IMAP and LMTP work can make deliveries wait behind the cleaner, especially during an S3 outage.
-4. **Run migrations around it.** The migration library takes a session-level lock. Apply migrations over a direct connection to PostgreSQL (see below).
-
-Sora itself keeps no session state on a connection and only uses transaction-scoped advisory locks, so a transaction pooler cannot strand its locks.
+Sora keeps no session state on a connection and only uses transaction-scoped advisory locks, so a transaction pooler cannot strand its locks.
 
 ## Migrations
 
@@ -124,13 +107,11 @@ A node whose binary is older than the schema starts normally. That is what makes
 
 1. Back up the database.
 2. Check the current version with `sora-admin migrate version --config /etc/sora/config.toml`, and read the comment at the top of each newer file in `db/migrations/` of the new release. Some say what to do first on a large database.
-3. On a large database, or behind a transaction pooler, apply the migrations yourself before you roll out the new binary, with a config whose `[database.write]` points straight at PostgreSQL:
+3. On a large database, apply the migrations yourself before you roll out the new binary:
 
    ```sh
-   sora-admin migrate up --config /etc/sora/migrate.toml
+   sora-admin migrate up --config /etc/sora/config.toml
    ```
-
-   For `sora-admin migrate`, write the host without a port and set `port`, or it fails with `invalid port`.
 4. Upgrade the nodes one by one. They find nothing left to migrate and start at once.
 5. Check `sora-admin migrate version` again: the new version, and `Dirty state: no`.
 
@@ -188,12 +169,10 @@ In PostgreSQL, connections that sit `idle in transaction` for minutes are usuall
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `database is required for configured servers but not configured` at startup | No `[database.write]`, or one left at `localhost` / `postgres` / `sora_mail_db`. | Configure the write endpoint. For a local test database with those values, use `hosts = ["127.0.0.1"]`. |
+| `database is required for configured servers but not configured` at startup | No `[database.write]`. | Configure the write endpoint. |
 | `Failed to initialize resilient database` at startup | No write host could be reached. | The line before names the error: host, port, password or network. |
-| `failed to parse as URL` or `invalid userinfo` | A special character in the user name or password. | Use letters, digits and `- . _ ~` only. |
 | Nodes exit with `timed out waiting for another instance to complete migrations` | Another node is running a long migration. | Let it finish, then start them. Next time, run `sora-admin migrate up` first. |
 | `prepared statement ... does not exist` | PgBouncer in transaction mode without prepared statement support. | PgBouncer 1.21 or later, `max_prepared_statements` above zero. |
 | `out of shared memory` from PostgreSQL | The lock table is full. | Check `pg_locks` for locks left behind, often session-level advisory locks through a transaction pooler. |
-| Reads fail after a replica went down | Sora does not move reads to the primary at runtime. | Bring the replica back, or remove `[database.read]` and restart. |
 | Writes fail with "read-only transaction" after a failover | The write host name still reaches the old primary. | Update DNS, the virtual IP or the pooler; Sora reconnects by itself. |
-| Too many connections on PostgreSQL | Two pools per host per process add up. | Lower `max_connections` on the endpoints, or put PgBouncer in front. |
+| Too many connections on PostgreSQL | The pools of all Sora processes add up. | Lower `max_connections` on the endpoints, or put PgBouncer in front. |

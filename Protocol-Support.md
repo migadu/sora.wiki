@@ -134,7 +134,7 @@ If the MTA delivers the same message twice (for example after a lost reply), Sor
 
 ### Big messages on slow links
 
-The MTA must send the whole message within 5 minutes. For a 50 MiB message that needs about 175 KB/s. A slower transfer fails with `421 4.4.2 Error reading message data` and the MTA retries. This is fixed in the LMTP library. Keep LMTP on a fast private network.
+The LMTP idle timeout (5 minutes) applies to each read, so a large message from an MTA that keeps sending is delivered however long the whole transfer takes.
 
 ## ManageSieve
 
@@ -151,10 +151,11 @@ ManageSieve lets clients (for example Thunderbird with a Sieve add-on, or Roundc
 
 | Protocol | Idle before login | Idle after login | Longest session |
 |---|---|---|---|
-| IMAP | 30 seconds (fixed) | 30 minutes (`command_timeout`) | 24 hours |
+| IMAP | 2 minutes (`auth_idle_timeout`) | 30 minutes (`command_timeout`) | 24 hours |
 | POP3 | 2 minutes (`auth_idle_timeout`) | 10 minutes (`command_timeout`) | 24 hours |
 | ManageSieve | 2 minutes (`auth_idle_timeout`) | 3 minutes (`command_timeout`) | 24 hours |
-| LMTP | 5 minutes (fixed) | not applicable | none |
+
+LMTP has no login. It closes a connection that sends nothing for 5 minutes.
 
 An IMAP client in `IDLE` is not idle in this sense: the keepalive keeps it open. When a timeout fires, Sora says so before closing, for example `* BYE [UNAVAILABLE] Idle timeout, please reconnect`. Clients reconnect on their own.
 
@@ -179,9 +180,7 @@ See [Proxy and Routing](Proxy-and-Routing).
 | Some messages fail to open with "temporarily unavailable". | The body is still uploading from another server, or S3 is not reachable. | Check the upload queue and S3 health; see [Monitoring](Monitoring). |
 | A search fails with `NO [LIMIT]`. | The account hit the search rate limit. | Wait a minute, or raise `limits.search_rate_limit_per_min`; see [Search](Search). |
 | The MTA logs `451 4.0.0 LMTP connections only allowed from trusted networks`. | The MTA's address is not in `trusted_networks` (or the private ranges when the list is empty). | Add the MTA's address to `[servers] trusted_networks`. |
-| Large incoming messages fail with `421 4.4.2 Error reading message data`. | The transfer took longer than 5 minutes. | Make the MTA-to-Sora link faster, or deliver over a local network. |
 | Folders appear named after the `+tag` of an address. | The built-in Sieve script files `+tag` mail into a folder of that name. | Expected behaviour; see [Sieve and Vacation](Sieve-and-Vacation). |
-| `disabled_caps = ["IDLE"]` does not hide IDLE. | IDLE is part of IMAP4rev2, which is still advertised. | Add `IMAP4rev2` to the list, or use a client filter, which handles this. |
 | New mail does not appear in a POP3 client until it reconnects. | Each POP3 session keeps the listing it loaded at the start. | Expected behaviour; the next session is up to date. |
 
 ## Related pages

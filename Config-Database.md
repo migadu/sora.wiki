@@ -2,10 +2,10 @@ This page covers the `[database]` section of Sora's config file and its two endp
 
 ## How the section is read
 
-- Sora reads `[database]` once, at startup. Restart the node to apply a change. A reload (SIGHUP) neither applies nor reports `[database]` changes.
+- Sora reads `[database]` once, at startup. Restart the node to apply a change. A reload (SIGHUP) reports a `[database]` change as needing a restart.
 - A key Sora does not know is ignored, with a warning at startup that names it. Check the startup log after each change. See [Configuration Overview](Configuration-Overview).
 - Durations are strings with Go units (`"30s"`, `"5m"`, `"1h"`) or a whole number of days (`"7d"`).
-- A **default** below is what Sora uses when the key is absent. `sora-admin` is the exception: it starts from empty values, so for it an absent `write_timeout` is 10 seconds and absent pool sizes are the driver's own defaults.
+- A **default** below is what Sora uses when the key is absent. `sora-admin` uses the same defaults.
 
 ## A working example
 
@@ -20,7 +20,7 @@ password = "3f0c9a6e1b2d4c58a7e9f01b2c3d4e5f"
 name = "sora_mail_db"
 ```
 
-That is all most single-server setups need. At startup Sora logs `Database: pool created successfully with failover` with `pool_type` `write` and `read` and the host, then either `Database: migrations are up to date` or the migrations it applied.
+That is all most single-server setups need. At startup Sora logs `Database: pool created successfully with failover` with the host, then either `Database: migrations are up to date` or the migrations it applied.
 
 A primary with two read replicas:
 
@@ -49,7 +49,7 @@ max_connections = 50
 
 ## The endpoints: `[database.write]` and `[database.read]`
 
-`[database.write]` is the primary: every write goes there, and so do reads that must see the latest data. `[database.read]` is optional and holds your read replicas; most reads go there. Without it, Sora opens a separate read pool to the write endpoint. See [Database](Database#read-replicas) for which query goes where.
+`[database.write]` is the primary: every write goes there, and so do reads that must see the latest data. `[database.read]` is optional and holds your read replicas; most reads go there. Without it, reads go to the write endpoint. See [Database](Database#read-replicas) for which query goes where.
 
 Both endpoints take the same keys:
 
@@ -61,11 +61,11 @@ Both endpoints take the same keys:
 | `password` | string | `""` | Password. |
 | `name` | string | `"sora_mail_db"` | Database name. |
 | `tls` | boolean | `false` | Encrypt the connection (`sslmode=require`). The server certificate is not checked; see [TLS](#tls). |
-| `max_connections` | integer | `100` | Most connections in one pool. Sora opens two pools per host; see [Connection pools](#connection-pools). |
+| `max_connections` | integer | `100` | Most connections in one pool. See [Connection pools](#connection-pools). |
 | `min_idle_connections` | integer | `5` for write, `10` for read | Idle connections each pool keeps ready, opened in the background. |
 | `query_timeout` | duration | `"30s"` | Timeout of read queries. This one, not `[database] query_timeout`, decides it; see [Timeouts](#timeouts). |
 
-The defaults of `hosts`, `user` and `name` together mean "no database" (see [Rules to know](#rules-to-know)). Always set them.
+Always set `hosts`, `user` and `name`.
 
 ### Advanced endpoint keys
 
@@ -80,28 +80,20 @@ Setting a count to `0` or a duration to `""` hands it to the driver's default (f
 ### Rules to know
 
 - **Nothing is inherited.** `[database.read]` does not copy `user`, `password` or `name` from `[database.write]`. Write them again.
-- **The built-in values mean "no database".** An endpoint whose `hosts` is `["localhost"]`, `user` is `"postgres"` and `name` is `"sora_mail_db"` counts as not configured, whatever its password. That is how a proxy-only node runs without a database. If your real database matches all three, write `hosts = ["127.0.0.1"]`. A node that needs the database then stops with `database is required for configured servers but not configured in [database.write] or [database.read]`.
-- **Safe characters only in `user` and `password`.** Sora puts them into a connection URL without escaping. A space or any of `/ ? # % [ ] ^ \` makes the connection fail, and `%` with two hex digits is decoded. Stick to letters, digits and `- . _ ~`, for example `openssl rand -hex 32`.
+- **An endpoint you do not write is not configured.** Without a `[database.write]` (or `[database.read]`) section in the file, Sora has no such endpoint. That is how a proxy-only node runs without a database. A node that needs the database and has none stops with `database is required for configured servers but not configured in [database.write] or [database.read]`.
+- **Any characters work in `user` and `password`.** Sora escapes them in the connection URL.
 - **IPv6** addresses need brackets and a port: `hosts = ["[2001:db8::10]:5432"]`.
-- **`sora-admin migrate`** uses only the first entry of `[database.write] hosts`, together with `port`. Write that host without a port and set `port`, or it fails with `invalid port`.
 
 ### When to change them
 
-- **Several Sora nodes, one PostgreSQL.** Each process can open up to 2 × `max_connections` per host. Four backends with the default 100 can open 800 connections to the primary. Lower `max_connections`, or use PgBouncer, so the total fits your PostgreSQL `max_connections`.
+- **Several Sora nodes, one PostgreSQL.** Every Sora process opens its own pools. Add up what all of them may open, and lower `max_connections`, or use PgBouncer, so the total fits your PostgreSQL `max_connections`.
 - **Behind PgBouncer.** Point `hosts` at PgBouncer, and size PgBouncer's pool for Sora's user as described on [Database](Database#pgbouncer). Sora's own `max_connections` then limits how many client connections each Sora process makes to PgBouncer.
-- **Failover.** The simplest setup points `[database.write] hosts` at a name or address that follows the primary (a DNS name your failover tooling updates, a virtual IP, or a pooler). You can also list every server that may become primary: the health check, every 30 seconds, marks a server that is in recovery (a standby) as unhealthy, and writes move to the one that answers as primary. But a host that is down when Sora starts is left out until the next restart.
+- **Failover.** The simplest setup points `[database.write] hosts` at a name or address that follows the primary (a DNS name your failover tooling updates, a virtual IP, or a pooler). You can also list every server that may become primary: the health check, every 30 seconds, marks a server that is in recovery (a standby) as unhealthy, and writes move to the one that answers as primary. A host that is down when Sora starts is retried in the background.
 - **Replicas.** Give `[database.read]` its own `max_connections` sized for read traffic, which is most of Sora's load.
 
 ## Connection pools
 
-For every host in `hosts`, Sora opens two pools with that endpoint's settings: one for writes, one for reads. Per Sora process:
-
-| Endpoint | Most connections | Idle connections kept |
-|---|---|---|
-| each write host | 2 × `max_connections` | 2 × `min_idle_connections` |
-| each read host | 2 × `max_connections` | 2 × `min_idle_connections` |
-
-The pools also open new connections with a 5-second connect timeout, and check their idle connections every 15 seconds.
+For every host in `hosts`, Sora opens connections with that endpoint's settings: `max_connections` is the upper limit and `min_idle_connections` the idle connections kept ready. The pools grow only as load needs. They also open new connections with a 5-second connect timeout, and check their idle connections every 15 seconds.
 
 ## The `[database]` keys
 
@@ -166,16 +158,14 @@ These apply to every connection of the process, write and read. With `tls = fals
 
 1. Start Sora and look for `Database: pool created successfully with failover` for each pool, and for `Database: migrations are up to date` or `Database: migration complete`.
 2. Run `sora-admin migrate version --config /etc/sora/config.toml`. It prints the schema version and `Dirty state: no`.
-3. On PostgreSQL, `SELECT count(*) FROM pg_stat_activity WHERE usename = 'sora';` shows Sora's connections. With the defaults and no read endpoint, expect about 10 idle ones per Sora process once its pools have warmed up.
+3. On PostgreSQL, `SELECT count(*) FROM pg_stat_activity WHERE usename = 'sora';` shows Sora's connections.
 
 ## Common problems
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `database is required for configured servers but not configured` | No `[database.write]`, or one left at `localhost` / `postgres` / `sora_mail_db`. | Configure it, or use `hosts = ["127.0.0.1"]` for such a local database. |
+| `database is required for configured servers but not configured` | No `[database.write]`. | Configure it. |
 | `Failed to initialize resilient database` | Sora could not reach any write host. | Read the line before it for the reason: name, port, password, `pg_hba.conf`, network. |
-| `failed to parse as URL`, `invalid userinfo` | A special character in `user` or `password`. | Use letters, digits and `- . _ ~` only. |
-| `invalid port` from `sora-admin migrate` | A port written inside `hosts`, or no `port` key. | `hosts = ["db.example.com"]` and `port = 5432`. |
 | Reads go to `localhost` or use the wrong user | `[database.read]` without `user`, `password` or `name`. | Write all of them in `[database.read]`. |
 | A changed setting has no effect | `[database]` is read only at startup. | Restart the node. |
 | Reads still time out after 30 seconds although `[database] query_timeout` was raised | The endpoint's `query_timeout` wins. | Set `query_timeout` in `[database.read]` (or `[database.write]`). |

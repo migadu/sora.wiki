@@ -3,7 +3,7 @@ This page explains how searching mail works in Sora, what your users can and can
 ## The short version
 
 - Every search runs in PostgreSQL. Sora never reads message bodies from S3 to answer a search.
-- Headers are searched in columns Sora fills when a message arrives: Subject, the first From, To and Cc address, Message-ID, In-Reply-To and References.
+- Headers are searched in columns Sora fills when a message arrives: Subject, the From, To and Cc addresses, Message-ID, In-Reply-To and References.
 - Bodies are searched by word, through a full-text index that a background worker builds a few seconds after delivery.
 - The body index is the only copy of the body's words in the database. Back it up. It cannot be rebuilt.
 - Expensive searches are rate limited per account (60 per minute by default). Cheap ones, such as "show unread", are free.
@@ -13,19 +13,17 @@ This page explains how searching mail works in Sora, what your users can and can
 | What the client asks for | What Sora compares | How |
 |---|---|---|
 | Subject | The decoded Subject (first 600 bytes) | The term appears anywhere in it, ignoring case. |
-| From, To | The **first** From or To address and its display name | The term appears anywhere in either, ignoring case. |
-| Cc | The **first** Cc address | The term appears anywhere in it, ignoring case. |
-| Bcc, Reply-To | Every Bcc or Reply-To address | The term must be the whole address. |
+| From, To, Cc | Every From, To or Cc address and its display name | The term appears anywhere in one of them, ignoring case. |
+| Bcc, Reply-To | Every Bcc or Reply-To address | The term appears anywhere in one of them, ignoring case. |
 | Message-ID | The Message-ID | Exact match, ignoring case. `<` and `>` are optional. |
-| In-Reply-To, References | The stored message IDs (without `<` `>`) | Exact match for In-Reply-To; the term appears anywhere for References. |
+| In-Reply-To, References | The stored message IDs | The term appears anywhere, ignoring case. `<` and `>` are optional. |
 | Any other header (`List-Id`, `X-...`) | Nothing | Never matches. |
 | Body | The body's words | All words of the term appear in the body, in any order. |
-| Text (header or body) | Body words, or Subject / first From / To / Cc | Either matches. |
+| Text (header or body) | Body words, or Subject / From / To / Cc | Either matches. |
 | Flags, keywords, dates, sizes, UIDs | Indexed columns | Cheap and exact. |
 
-Two of these surprise users most often:
+One of these surprises users most often:
 
-- **Only the first recipient is searchable by To and Cc.** A message to `alice@example.com, bob@example.com` is found by "To: alice" but not by "To: bob".
 - **Body search matches whole words.** "report" does not find "reports" or "reporting". There is no stemming and no prefix matching. Word order does not matter: "quarterly report" finds a body with both words anywhere.
 
 The User API search (`GET /user/mailboxes/{name}/search?q=...`) works like IMAP TEXT and returns the newest 100 matches. See [User API](User-API).
@@ -85,6 +83,7 @@ fts_retention = "365d"
 - Age counts from the message's sent date (its `Date` header). When there is none, the delivery time or the APPEND date is used.
 - Mail already older than the retention when it arrives (old mail being imported, for example) is not indexed at all. `--fts-retention` on `sora-admin import maildir` can choose another window for one import; see [Migrate from Dovecot](Setup-Migrate-from-Dovecot).
 - The cleaner prunes expired entries once per cleanup cycle (`[cleanup] wake_interval`, default one hour), at most 10,000 entries per cycle across the whole deployment. On a large existing database, the first pruning takes many cycles.
+- A negative value stops startup.
 - The messages stay. Only searching their body stops working.
 - Raising the retention later does not bring pruned entries back.
 - `[cleanup]` is read at startup: restart after changing it.
@@ -108,12 +107,14 @@ Searches run on your read replicas if you have them, except in a session that ha
 
 | Limit | Default | What the client sees |
 |---|---|---|
-| Criteria too complex (more than 10 body or text terms in a group, terms over 1000 bytes, nesting deeper than 30, a SINCE-BEFORE span over 365 days, and others) | fixed | `NO [SERVERLIMIT] Search criteria too complex` |
-| Impossible criteria (empty term, SINCE after BEFORE, LARGER not below SMALLER) | fixed | `BAD [CLIENTBUG] Search criteria invalid` |
+| Criteria too complex (more than 10 body or text terms in a group, terms over 1000 bytes, nesting deeper than 30, and others) | fixed | `NO [LIMIT] Search criteria too complex` |
+| Malformed criteria (a term with a NUL character, an empty header name) | fixed | `BAD [CLIENTBUG] Search criteria invalid` |
 | More than 100,000 matching messages in SEARCH or SORT | fixed | `NO [LIMIT] Search matches too many messages, narrow the search` |
 | More than N messages in THREAD | `limits.thread_max_messages = 50000` | `NO [LIMIT] THREAD matches more than N messages, narrow the search` |
 | A search running too long | 30 s per IMAP command, 1 min in the database | `NO [UNAVAILABLE] Service temporarily unavailable, please try again later` |
 | Too many expensive searches | 60 per minute per account | `NO [LIMIT] search rate limit exceeded: ...` |
+
+Criteria that cannot match, such as SINCE after BEFORE, are valid: the search succeeds with no matches. An empty BODY or TEXT term matches every message.
 
 A search whose only criterion is ALL is never capped, so clients and tools such as imapsync can list every message of a big folder. THREAD has no such exemption.
 
@@ -183,8 +184,6 @@ The step-by-step procedures are in [DATABASE.md, section 9](https://github.com/m
 |---|---|---|
 | A body search does not find a message that arrived a moment ago. | The worker has not indexed it yet. | Wait up to 30 seconds. If it never shows up, check `sora_fts_queue_depth` and the worker's log lines. |
 | A body search never finds a message, but header searches do. | The message has no body index entry: no text, older than `fts_retention`, or unparseable text. | Expected. See [Messages body search cannot find](#messages-body-search-cannot-find). |
-| "To: bob" does not find a message sent to Alice and Bob. | Only the first To address is searchable. | Search for the first recipient, or use a body or TEXT search. |
-| A Bcc or Reply-To search finds nothing. | Bcc and Reply-To compare the whole address. Sora lowercases the search term, so an address written with capital letters in the message cannot match. | Search for the whole address. For addresses with capitals, this is a known limitation. |
 | Searching "invoic" does not find "invoice". | Body search matches whole words only. | Search for the whole word. |
 | Clients show "too many results" errors. | More than 100,000 matches. | Narrow the search (a date range, a folder). |
 | Clients show rate limit errors while browsing. | Too many content searches from one account, often several devices at once. | Raise `search_rate_limit_burst` or `search_rate_limit_per_min`. |

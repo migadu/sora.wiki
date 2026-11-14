@@ -152,8 +152,7 @@ max_age = "12h"
 addr = "http://127.0.0.1:8080"
 api_key = "ADMIN-API-KEY"
 
-# Local Admin API: it opens the database connection on this node, and it is
-# where sora-admin reads the proxies' view of the backends.
+# Local Admin API: where sora-admin reads the proxies' view of the backends.
 [[server]]
 type = "http_admin_api"
 name = "admin-api"
@@ -212,12 +211,13 @@ connect_timeout = "5s"
 
 What matters here:
 
-- **The `[database]` and the Admin API go together.** A node that runs only proxies connects to PostgreSQL only if it also runs an Admin API or User API server (or a proxy with `lookup_local_users`). Without that connection the proxies could not check passwords, the auth cache would be unused, and maintenance would not be honored. The Admin API is bound to 127.0.0.1, and it is also how `sora-admin health status --backends` sees the proxies' view of the backends.
-- `trusted_networks` lists the MTA. The LMTP proxy accepts connections only from that list; it is empty by default.
+- **`[database]`** is where the proxies check passwords and read the maintenance list; the auth cache needs it too.
+- The Admin API is bound to 127.0.0.1. It is how `sora-admin health status --backends` sees the proxies' view of the backends.
+- `trusted_networks` lists the MTA. The LMTP proxy accepts connections only from that list.
 - `remote_addrs` is the same pair of backends in every proxy, with each protocol's port. Every proxy hashes a user to the same backend.
 - `connect_timeout = "5s"` lets a dead backend be skipped quickly on a fast private network (the default is 30 seconds).
 - Do not set `tls_verify` on the listeners: it would demand client certificates.
-- `max_age = "12h"` bounds how long an old password keeps working through the auth cache after a password change. See [Proxies and Pools configuration](Config-Proxies-and-Pools#auth_cache).
+- `max_age = "12h"` makes the proxy check each cached password in PostgreSQL again at least every 12 hours. See [Proxies and Pools configuration](Config-Proxies-and-Pools#auth_cache).
 
 Create the cache directory and start the proxy:
 
@@ -278,8 +278,8 @@ Run these on the proxy node or a backend: any host whose config reaches the data
 
 ## Going further
 
-- **Two or more proxy nodes.** Give each the same proxy config (with its own `addr` for LMTP) and put them behind DNS or a load balancer that passes TCP through. The load balancer must not send PROXY headers: the mail proxies do not read them. Join the proxy nodes in a cluster ([Cluster setup](Setup-Cluster)) and set `enable_affinity = true` in every proxy block; users who failed over then stay put, and per-user connection limits apply across nodes.
-- **TLS to the backends.** On each backend block set `tls = true` with a certificate (and `tls_use_starttls = true` if you want STARTTLS on the same port). On each proxy block set `remote_tls = true`, `remote_tls_verify = true` (and `remote_tls_use_starttls = true` for STARTTLS). For a private CA, `remote_tls_ca_file` works only on `pop3_proxy`; for the other proxies use a `[[pool]]` block with `remote_tls_ca_file` instead of `remote_addrs`.
+- **Two or more proxy nodes.** Give each the same proxy config (with its own `addr` for LMTP) and put them behind DNS or a load balancer that passes TCP through. If the load balancer sends PROXY headers, set `proxy_protocol = true` in the proxy blocks and add the load balancer to `[servers] trusted_networks`. Join the proxy nodes in a cluster with `[cluster.affinity] enabled = true` ([Cluster setup](Setup-Cluster)) and set `enable_affinity = true` in every proxy block; users who failed over then stay put, and per-user connection limits apply across nodes.
+- **TLS to the backends.** On each backend block set `tls = true` with a certificate (and `tls_use_starttls = true` if you want STARTTLS on the same port). On each proxy block set `remote_tls = true`, `remote_tls_verify = true` (and `remote_tls_use_starttls = true` for STARTTLS). For a private CA, set `remote_tls_ca_file` on each proxy block.
 - **More backends.** Add the backend to `remote_addrs` of every proxy and restart the proxies. About a third of the users move to the new backend when a third backend joins; their mail is in the shared database and bucket, so nothing has to be copied.
 - **Users in your own system, or backends with separate databases.** Use a lookup API and named pools: [Backend Pools setup](Setup-Backend-Pools).
 
@@ -287,13 +287,11 @@ Run these on the proxy node or a backend: any host whose config reaches the data
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Every IMAP, POP3 or ManageSieve login fails; the proxy logs `session panic recovered` and, at startup, `Skipping database initialization` | The proxy node has no database connection. | Add the `http_admin_api` server (or `lookup_local_users`) as in step 2. |
 | `NO [UNAVAILABLE] Backend server authentication failed`; proxy logs `Backend authentication failed` | `master_sasl_username` or `master_sasl_password` differ between proxy and backend, or the proxy is not in `master_sasl_allowed_networks`. | Make them equal; check the allowed networks. |
 | `NO [UNAVAILABLE] Backend server temporarily unavailable`; proxy logs `Failed to connect to backend` | No backend reachable: firewall, wrong port, or Sora stopped on the backends. | Check `sora-admin health status --backends` and the firewall. |
 | Backend logs `PROXY protocol: rejecting connection from TRUSTED peer` | The backend listener has `proxy_protocol = true` but the proxy does not send the header. | Set `remote_use_proxy_protocol = true` in that proxy block, or remove `proxy_protocol` from the backend. |
 | Backend refuses to start: `proxy_protocol is enabled ... but [servers] trusted_networks is empty` | `proxy_protocol` without trusted networks. | Add the proxy addresses to the backend's `trusted_networks`. |
 | Backend logs show 10.0.0.10 as the client address | The backend does not trust the proxy, or no client address is sent. | Add the proxy to the backend's `trusted_networks`; set `remote_use_proxy_protocol` on the proxy and `proxy_protocol` on the backend. |
 | Postfix: `connection refused` or the connection closes at once; proxy logs `LMTP Proxy: Connection rejected - not from trusted network` | The MTA is not in the proxy node's `trusted_networks`. | Add it. |
-| Proxy logs `Backend maintenance is not honored on this node` | No database connection on the proxy node. | As in the first row. |
-| `sora-admin health status --backends` fails with `HTTP API address not configured (set http_api_addr in config)`, or with an authorization error | `[admin_cli]` is missing (the message names an old key; the keys are `[admin_cli] addr` and `api_key`), or its `api_key` differs from the Admin API server's. | Add `[admin_cli]` as in step 2, with the same key as the `http_admin_api` block. |
-| Clients get a certificate error from a load balancer in front, or garbage at login | The load balancer sends PROXY headers to a mail proxy. | Turn PROXY headers off for those ports; the mail proxies do not read them. |
+| `sora-admin health status --backends` fails because the HTTP API address is not configured, or with an authorization error | `[admin_cli]` is missing, or its `api_key` differs from the Admin API server's. | Add `[admin_cli]` as in step 2, with the same key as the `http_admin_api` block. |
+| Clients get a certificate error from a load balancer in front, or garbage at login | The load balancer sends PROXY headers to a mail proxy block without `proxy_protocol = true`. | Set `proxy_protocol = true` on those proxy blocks and add the load balancer to `[servers] trusted_networks`, or turn PROXY headers off. |

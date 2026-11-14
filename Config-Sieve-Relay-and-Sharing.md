@@ -2,7 +2,7 @@ This page lists the settings for Sieve filtering, the outbound relay and its que
 
 ## Rules for all these sections
 
-- Every section on this page is read **once, at startup**. To change a value, restart Sora. A reload (`SIGHUP`) logs that `[sieve]` or `[shared_mailboxes]` changed and needs a restart; it does not even mention `[relay]` and `[spam_training]`. The one exception is `max_script_size` in a `managesieve` server block, which a reload applies.
+- Every section on this page is read **once, at startup**. To change a value, restart Sora. A reload (`SIGHUP`) logs each changed section as needing a restart and applies nothing. The one exception is `max_script_size` in a `managesieve` server block, which a reload applies.
 - Durations use Go syntax (`"90s"`, `"1h30m"`) or whole days (`"7d"`). Sizes use units such as `"16kb"` or `"50mb"`.
 - A key Sora does not know is ignored, with a warning at startup that names it. Check those warnings after editing.
 - How the file is loaded as a whole is on [Configuration Overview](Configuration-Overview).
@@ -70,7 +70,7 @@ max_script_size = "16kb"
 | `limits.redirect_rate_window` | `lmtp`, `http_admin_api` | duration | `"1h"` | The window for the limit above. An invalid value means 1 hour. |
 | `limits.max_redirect_hops` | `lmtp`, `http_admin_api` | integer | `2` | How many times Sora may redirect one message, counted in its `X-Sora-Loop` header. `1` allows a single redirect. `0` means no limit; `Delivered-To` loop detection still applies. |
 | `max_script_size` | `managesieve` | size | `"16kb"` | Largest script accepted over ManageSieve, advertised as `MAXSCRIPTSIZE`. The User API and `sora-admin` have a fixed 64 KB limit instead. |
-| `supported_extensions` | `managesieve_proxy` | list of strings | the default set | What the ManageSieve proxy advertises before login. Keep it equal to `[sieve] enabled_extensions` on the backends. On a `managesieve` backend this key has no effect. |
+| `supported_extensions` | `managesieve_proxy` | list of strings | the default set | What the ManageSieve proxy advertises before login. Keep it equal to `[sieve] enabled_extensions` on the backends. |
 
 **When to change them:** lower `redirect_rate_limit` if accounts are used to forward spam; raise it for accounts that legitimately forward a lot. Leave `max_redirect_hops` at 2 unless you have long forwarding chains between your own accounts.
 
@@ -92,11 +92,11 @@ smtp_helo_host = "mx1.example.com"
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `type` | string | `""` | `"smtp"` or `"http"`. Empty turns the relay and its queue off. Any other value logs a `FATAL` line at startup, but Sora keeps running with a queue nothing sends: fix it. |
+| `type` | string | `""` | `"smtp"` or `"http"`. Empty turns the relay and its queue off. Any other value stops startup with `unsupported [relay] type`. |
 | `smtp_host` | string | none | The relay as `host:port`. Required for SMTP. Not checked at startup; without it every send fails and is retried. |
-| `smtp_tls` | bool | `false` | Use TLS. `false` means plain text. |
+| `smtp_tls` | bool | — | Use TLS. `false` means plain text. Set it explicitly; `true` is recommended. |
 | `smtp_use_starttls` | bool | `false` | With `smtp_tls = true`, upgrade with STARTTLS instead of starting with TLS. Fails if the relay does not offer STARTTLS. |
-| `smtp_tls_verify` | bool | `false` | Check the relay's certificate. Set it to `true`. |
+| `smtp_tls_verify` | bool | — | Check the relay's certificate against the system roots and the host name in `smtp_host`. Set it explicitly; `true` is recommended. |
 | `smtp_helo_host` | string | the machine's hostname | Name sent in `EHLO`. Set it to the node's fully qualified name. |
 
 There is no user name or password: Sora does not use SMTP AUTH. Allow the backends on the relay by IP address, or use a client certificate.
@@ -149,11 +149,11 @@ With the defaults, the attempts span about 4 days and 7 hours.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `worker_interval` | duration | `"1m"` | How often the worker looks for due messages. New messages from LMTP are sent at once anyway. An invalid value means 1 minute, with a warning. |
+| `worker_interval` | duration | `"1m"` | How often the worker looks for due messages. New messages are sent at once anyway. An invalid value means 1 minute, with a warning. |
 | `batch_size` | integer | `100` | Most messages sent in one pass. `0` or less means 100. |
 | `concurrency` | integer | `5` | Most messages sent at the same time. `0` or less means 5. |
 | `cleanup_interval` | duration | `"1h"` | How often old failed messages and crash leftovers are cleaned up. An invalid value stops startup. |
-| `circuit_breaker_threshold` | integer | `5` | Temporary failures in a row, within 10 seconds, that pause sending. `0` or less means 5. |
+| `circuit_breaker_threshold` | integer | `5` | Temporary failures in a row that pause sending. `0` or less means 5. |
 | `circuit_breaker_timeout` | duration | `"30s"` | How long sending pauses before test messages go out. An invalid value stops startup. |
 | `circuit_breaker_max_requests` | integer | `3` | Test messages allowed after a pause. `0` or less means 3. |
 
@@ -182,6 +182,7 @@ max_requests = 3
 | `endpoint` | string | none | URL that receives one JSON `POST` per moved message. |
 | `auth_token` | string | none | Sent as `Authorization: Bearer <token>`. |
 | `timeout` | duration | `"10s"` | Time limit for one request. An invalid value leaves training off, with the warning `Failed to initialize spam training client`. |
+| `max_message_size` | size | `"10mb"` | Larger messages are not submitted; Sora skips them before downloading the body. |
 
 **Advanced** (`[spam_training.circuit_breaker]`):
 
@@ -190,8 +191,6 @@ max_requests = 3
 | `threshold` | integer | `5` | Failed requests in a row that pause training. `0` or less means 5. |
 | `timeout` | duration | `"30s"` | How long training pauses. |
 | `max_requests` | integer | `3` | Test requests after a pause. `0` or less means 3. |
-
-**Keys with no effect:** `max_message_size`, `max_attachment_size` and `async` are accepted but not used. Reports are always sent in the background, attachments are always stripped, and there is no size limit. Leave them out.
 
 ## [shared_mailboxes]
 
@@ -208,7 +207,7 @@ allow_anyone_identifier = false
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `enabled` | bool | `false` | Turns sharing on: the shared namespace appears and folders created under the prefix are shared. Turning it off later does not remove existing shared folders or their rights. |
-| `namespace_prefix` | string | `"Shared/"` | Prefix of shared folder names, matched without regard to case. End it with `/`. Never leave it empty while sharing is on: every new folder would become shared. Sora does not check this value. |
+| `namespace_prefix` | string | `"Shared/"` | Prefix of shared folder names, matched without regard to case. `Shared/` covers the root `Shared` and the names under `Shared/`, not `SharedNotes`. Sora refuses to start with an empty prefix while sharing is on. |
 | `allow_user_create` | bool | `false` | Lets users create top-level shared folders over IMAP. With `false`, only `sora-admin mailbox create` can. Users with the `k` right can always create subfolders. |
 | `allow_anyone_identifier` | bool | `false` | Lets rights be granted to `anyone`, meaning every user of the owner's domain. Turning it off later keeps existing `anyone` grants until they are removed. |
 

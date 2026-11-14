@@ -55,7 +55,7 @@ flowchart TD
 
 **2. The pool.** Everything else happens inside one group of backends. Without named pools, that group is the proxy's `remote_addrs` list. With named pools, it is the pool the API named, or the pool marked `default = true` when it named none.
 
-**3. Affinity.** Affinity remembers the backend a user was last connected to. It needs a cluster ([Clustering](Clustering)): the proxies share the map by gossip, so every proxy node knows it. Affinity is used only if the proxy block says `enable_affinity = true`, and only if that backend is still in the user's pool, healthy and not in maintenance. A proxy also looks at the user's affinity for other protocols, so that delivery, POP3 and IMAP of one user reach the same machine and its cache.
+**3. Affinity.** Affinity remembers the backend a user was last connected to. It needs a cluster with `[cluster.affinity] enabled = true` ([Clustering](Clustering)): the proxies share the map by gossip, so every proxy node knows it. Affinity is used only if the proxy block says `enable_affinity = true`, and only if that backend is still in the user's pool, healthy and not in maintenance. A proxy also looks at the user's affinity for other protocols, so that delivery, POP3 and IMAP of one user reach the same machine and its cache.
 
 **4. Consistent hashing.** The username is hashed onto a ring made from the pool's backends. Every proxy with the same backends puts the same user on the same backend, without talking to each other. Adding or removing a backend moves only a share of the users.
 
@@ -79,7 +79,7 @@ A lookup API is an HTTPS endpoint you run. For each login (and each LMTP recipie
 
 A `404` means "not a user here". With `lookup_local_users = true` the proxy then tries PostgreSQL, which lets you keep some users in the API and others in Sora. `401` and `403` mean "wrong password". A `5xx`, a timeout or a broken answer means the API is unavailable; a circuit breaker stops calling an API that keeps failing.
 
-What a user sees when the API is unavailable depends on the protocol. Mail clients get a failed login. Postfix gets `451 4.4.3`, so it keeps the message and retries. Plan your API's availability like your database's. [Proxies and Pools configuration](Config-Proxies-and-Pools#serverremote_lookup) lists the keys, and [PROXY.md](https://github.com/migadu/sora/blob/main/docs/PROXY.md#4-remote-lookup) the exact request and answer formats.
+When the API is unavailable, the answer is a temporary failure. Mail clients get a temporary error they can retry, and the attempt does not count as a failed login. Postfix gets `451 4.4.3`, so it keeps the message and retries. Plan your API's availability like your database's. [Proxies and Pools configuration](Config-Proxies-and-Pools#serverremote_lookup) lists the keys, and [PROXY.md](https://github.com/migadu/sora/blob/main/docs/PROXY.md#4-remote-lookup) the exact request and answer formats.
 
 ## Named backend pools
 
@@ -154,17 +154,17 @@ One is enough. The backend accepts any of them only from addresses in its `[serv
 | Auth cache (`[auth_cache]`) | SQLite file | Database queries for password checks, after a restart | no |
 | Affinity cache (`[cluster.affinity] cache_path`) | SQLite file | The affinity map, so a restarted proxy routes users as before | no |
 
-Two of them have a side effect worth knowing. A user who logged in recently can still log in with an old password for a while after changing it: up to 5 minutes through the lookup cache, and through the auth cache until the entry is older than its `max_age` (24 hours by default). Lower those values if that matters to you.
+A password change, credential removal or account deletion made through the Admin API or `sora-admin` stops the old credentials at the proxies at once, whichever node or tool makes it: both caches drop the account's entries. A password changed in your lookup API's own system reaches a proxy when its lookup cache entry expires, up to 5 minutes later.
 
 ## Proxy nodes and the database
 
-A node that runs only proxies connects to PostgreSQL only when it also runs an Admin API or User API server, or a proxy has `lookup_local_users = true`. Without a database connection:
+A node whose proxies all check users through the lookup API, none with `lookup_local_users = true`, does not need PostgreSQL to check users. Without a database connection:
 
 - the proxies can only check users through the lookup API;
 - backend maintenance is not honored;
 - the auth cache is not used.
 
-So a proxy node that checks passwords in PostgreSQL should also run an `http_admin_api` server. You want one there anyway: the proxies' view of backend health lives in that process, and `sora-admin health status --backends` reads it through the Admin API. [Proxy and Backends setup](Setup-Proxy-and-Backends) does this.
+A proxy node usually runs an `http_admin_api` server too: the proxies' view of backend health lives in that process, and `sora-admin health status --backends` reads it through the Admin API. [Proxy and Backends setup](Setup-Proxy-and-Backends) does this.
 
 ## What to watch
 

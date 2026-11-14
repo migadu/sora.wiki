@@ -2,7 +2,7 @@ This page covers the five config sections that decide how Sora stores mail: `[s3
 
 ## Before you start
 
-- These sections matter only on **backends**: nodes that run an `imap`, `pop3` or `lmtp` server. Proxies and API-only nodes ignore them.
+- These sections matter only on **backends**: nodes that run an `imap`, `pop3` or `lmtp` server. A node with a User API also reads `[s3]`, to serve message bodies. Proxies ignore them.
 - They are global: they apply to the whole node, not to one `[[server]]` block.
 - They are read at startup. **Restart `sora` after you change them.** A SIGHUP does not apply them.
 - `sora-admin` reads the same file. It needs `[s3]` for purges, imports and checks, `[uploader]` for the upload queue commands, and `[local_cache]` for the cache commands.
@@ -90,7 +90,6 @@ max_staging_size = "50gb"
 - **Use the same filesystem as `[local_cache] path`.** After an upload the file moves into the cache. On one filesystem that is a rename; across filesystems it is a full copy.
 - **Set `max_staging_size`** below the free space of that disk. During a long S3 outage the limit makes your mail transfer agent queue the mail, instead of the disk filling up.
 - **`instance_id`.** Each `sora` process that shares the database needs a different one, and it must not change between restarts: queued uploads belong to it. Set it when you run two Sora processes on one host, or in containers whose hostname changes. Before you change it on a running node, stop delivering to it and wait until `sora-admin uploader status` shows nothing queued. See [Architecture Overview](Architecture-Overview#node-names).
-- **Set `path` explicitly.** `sora-admin` reads it from the same file but does not fill in the server's default.
 
 ### Advanced
 
@@ -102,7 +101,7 @@ max_staging_size = "50gb"
 | `retry_interval` | duration | `"30s"` | How long a failed upload waits before it is tried again. Also the first pause when every upload of a round fails; the pause doubles up to 10 minutes. |
 | `cleanup_grace_period` | duration | `"1h"` | How old a staging file must be before the cleanup of leftover files may remove it. Keep it longer than any database transaction. |
 
-Raise `concurrency` if uploads cannot keep up and your S3 provider accepts more parallel requests. With encryption on, every upload in flight holds its message in memory. Keep `concurrency`, `batch_size` and `max_attempts` above 0: Sora does not check them, and 0 stops all uploads.
+Raise `concurrency` if uploads cannot keep up and your S3 provider accepts more parallel requests. With encryption on, every upload in flight holds its message in memory.
 
 ## `[local_cache]`
 
@@ -118,15 +117,14 @@ max_object_size = "5mb"
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `path` | string | `"/tmp/sora/cache"` | The cache directory. |
-| `capacity` | size | `"1gb"` | Target size. Enforced at each purge, not on every write. |
-| `max_object_size` | size | `"5mb"` | Largest body kept after reading it from S3. Freshly uploaded bodies always go in, whatever their size. |
+| `capacity` | size | `"1gb"` | Total size the cache is kept within. |
+| `max_object_size` | size | `"5mb"` | Largest body kept in the cache, after an upload or an S3 read. |
 | `purge_interval` | duration | `"12h"` | How often the cache is trimmed to `capacity` and cleaned. Also runs at startup. |
 
 **Advice**
 
 - **`capacity`.** The default of 1 GB is small for a production backend. A larger cache means fewer S3 reads and faster opening of messages. Watch `sora_cache_operations_total` by `result` (hits and misses) to see how well it works.
-- **Leave headroom on the disk.** Between two purges the cache keeps growing, by every message the node uploads and every body it reads. If the disk is tight, shorten `purge_interval`.
-- **Set `path` explicitly**, on the same filesystem as `[uploader] path`. The `sora-admin cache` commands read it from the same file but do not fill in the server's default.
+- **Set `path` explicitly**, on the same filesystem as `[uploader] path`.
 
 ### Warmup
 
@@ -139,7 +137,7 @@ When a user logs in over IMAP, Sora can fetch their newest messages into the cac
 | `warmup_message_count` | int | `50` | Newest messages per folder to fetch. |
 | `warmup_async` | bool | `true` | Warm in the background. With `false`, the login waits until warmup is done. |
 | `warmup_timeout` | duration | `"5m"` | Longest time one warmup may take. |
-| `warmup_interval` | duration | not applied | Accepted, but ignored: an account is warmed at most once every 24 hours. |
+| `warmup_interval` | duration | `"24h"` | Shortest time between two warmups of one account. |
 
 Warmup costs one S3 request per message not yet cached. Turn it off if your S3 provider charges heavily for requests and users rarely open old mail on login.
 
@@ -176,8 +174,7 @@ purge_poll_interval = "30s"
 
 - **`grace_period`** is your safety net against mistakes: the time to restore a deleted message or account. Mail is removed from S3 only after it. It also sets other ages:
   - unuploaded mail is never removed before it is this old;
-  - a soft-deleted account is removed after about twice this long;
-  - records of sent vacation replies are kept this long, so a vacation `:days` period longer than `grace_period` is shortened to it.
+  - a soft-deleted account is removed after about twice this long.
 
   `"0"` removes expunged mail at the next cycle, with no way back.
 - **`wake_interval`.** One cycle spends at most about 2 minutes deleting from S3. If expunged mail piles up faster than that, shorten the interval.
@@ -189,7 +186,7 @@ purge_poll_interval = "30s"
 |---|---|---|---|
 | `instance_liveness_threshold` | duration | `"7d"` | How long a backend must be silent before the mail still waiting on its disk may be removed. Zero or negative uses the default. |
 | `fts_retention` | duration | none (keep) | How long the search index keeps an entry. See [Search](Search). |
-| `health_status_retention` | duration | `"30d"` | How long health check history is kept in the database. `"0"` keeps it forever. |
+| `health_status_retention` | duration | `"30d"` | Health status rows not updated for this long are deleted. `"0"` keeps them. |
 
 Keep `instance_liveness_threshold` well above the longest time a backend might be down for maintenance. A backend that is only rebooting must never look gone: the mail on its disk exists nowhere else.
 
@@ -209,7 +206,7 @@ max_total_size = 1048576
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `max_entry_size` | int (bytes) | `65536` | Largest single value. Over IMAP, a value sent as a literal is also limited to 4096 bytes, so larger values cannot be set that way. |
+| `max_entry_size` | int (bytes) | `65536` | Largest single value. |
 | `max_entries_per_mailbox` | int | `100` | Most entries on one folder. If `0`, folder entries are limited by `max_entries_per_server` instead. |
 | `max_entries_per_server` | int | `50` | Most account-wide entries (the ones a client sets on the empty folder name). |
 | `max_total_size` | int (bytes) | `1048576` | Most bytes of values per account, folder and account entries together. |

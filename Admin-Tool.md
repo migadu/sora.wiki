@@ -16,8 +16,7 @@ Commands reach different things, and that decides where you run them:
 |---|---|
 | accounts, credentials, mailbox, messages, acl, sieve, backends, health, migrate | PostgreSQL (`[database]`) |
 | account purge, import, export, verify, uploader resolve | PostgreSQL and S3 (`[s3]`) |
-| connections, stats, auth-cache, affinity-cache, `health status --backends` | A running Admin API, set in `[admin_cli]` |
-| affinity | A running Admin API, taken from the `http_admin_api` `[[server]]` block |
+| connections, stats, auth-cache, affinity-cache, affinity, `health status --backends` | A running Admin API, set in `[admin_cli]` |
 | relay, cache stats and purge, uploader resolve, tls cache | Files on the host you run them on |
 
 For the Admin API commands, add this to the config file you use with `sora-admin`:
@@ -76,7 +75,7 @@ Passwords belong to addresses, not to the account. This changes the password of 
 sora-admin --config config.toml accounts update --email anna@example.com --password 'New-pass'
 ```
 
-Repeat it for each alias whose password you want to change. Open sessions are not closed; [kick them](#kick-a-users-connections) if needed.
+Repeat it for each alias whose password you want to change. The old password stops working at once on every node, because cached logins are dropped. Open sessions are not closed; [kick them](#kick-a-users-connections) if needed.
 
 ### Make another address the primary
 
@@ -126,7 +125,7 @@ sora-admin --config config.toml accounts delete --email anna@example.com --confi
 
 This deletes the account's mailboxes, messages, S3 objects, search index and addresses right away. It cannot be undone. It needs `[s3]` in the config file. If it is interrupted, run it again, or let a server's purge worker finish it; the account stays out of service in the meantime.
 
-Neither kind of delete closes sessions that are already open. Kick them afterwards.
+Both kinds of delete end the account's open sessions and drop its cached logins on every node.
 
 ### Remove a whole domain
 
@@ -247,7 +246,7 @@ sora-admin --config config.toml affinity get --user anna@example.com --protocol 
 sora-admin --config config.toml affinity delete --user anna@example.com --protocol imap
 ```
 
-These commands use the `addr` and `api_key` of the first `http_admin_api` `[[server]]` block in the config file, not `[admin_cli]`, so run them with the config of a node that serves the Admin API. See [Proxy and Routing](Proxy-and-Routing).
+These commands call the Admin API set in `[admin_cli]`. See [Proxy and Routing](Proxy-and-Routing).
 
 ## Backends and health
 
@@ -288,7 +287,7 @@ When a message cannot be fetched, check its body in S3 by content hash and the a
 sora-admin --config config.toml verify hash --email anna@example.com --hash 31feeacf2ac9...402b --details
 ```
 
-It checks that the object exists, downloads and decrypts it, and compares its BLAKE3 hash. `--details` lists the messages that use it. `--skip-db` works without a database, and `--download PATH` saves the raw object for a closer look. Messages imported from a maildir carry SHA-256 hashes and fail this check even when they are fine; see [IMPORT_EXPORT.md](https://github.com/migadu/sora/blob/main/docs/IMPORT_EXPORT.md#5-what-sora-stores-for-each-message).
+It checks that the object exists, downloads and decrypts it, and compares its BLAKE3 hash. `--details` lists the messages that use it. `--skip-db` works without a database, and `--download PATH` saves the raw object for a closer look.
 
 ### Compare an account with S3
 
@@ -296,7 +295,7 @@ It checks that the object exists, downloads and decrypts it, and compares its BL
 sora-admin --config config.toml verify s3 --email anna@example.com --show-missing
 ```
 
-This lists messages whose object is missing and objects that no live message uses. Read the report before you use `--fix-orphaned`: it also deletes objects of deleted messages that could still be restored.
+This lists messages whose object is missing and objects that no message uses. `--fix-orphaned` deletes those objects; it leaves alone the objects of deleted messages, which can still be restored.
 
 ### Stuck uploads
 
@@ -305,7 +304,7 @@ sora-admin --config config.toml uploader status
 sora-admin --config config.toml uploader resolve --dry-run
 ```
 
-`status` shows the upload queue and the uploads that ran out of attempts. `resolve` repairs those whose object is in S3, retries those whose file is still in this host's spool, and deletes the rows of messages whose body is lost. Run it on the backend that owns the uploads, with a config file that sets `[uploader] path`, and always read the dry run first. [Mail Storage](Mail-Storage) explains the upload path.
+`status` shows the upload queue and the uploads that ran out of attempts. `resolve` repairs those whose object is in S3, retries those whose file is still in this host's spool, and deletes the rows of messages whose body is lost. Run it on the backend that owns the uploads, with its config file, and always read the dry run first. [Mail Storage](Mail-Storage) explains the upload path.
 
 ### The local cache
 
@@ -315,7 +314,7 @@ sora-admin --config config.toml cache metrics
 sora-admin --config config.toml cache purge --confirm
 ```
 
-`stats` and `purge` act on `[local_cache] path` on the host where you run them; the path must be set in the file. A purge is safe: bodies are fetched from S3 again.
+`stats` and `purge` act on `[local_cache] path` on the host where you run them. A purge is safe: bodies are fetched from S3 again.
 
 ## Queues and certificates
 
@@ -329,7 +328,7 @@ sora-admin --config config.toml relay list --queue failed
 sora-admin --config config.toml relay requeue --id all --confirm
 ```
 
-`list` shortens IDs to 8 characters; `show`, `delete` and `requeue` need the full ID, which is the file name in the queue directory. See [Relay and Spam Training](Relay-and-Spam-Training).
+See [Relay and Spam Training](Relay-and-Spam-Training).
 
 ### Let's Encrypt certificates
 
@@ -339,7 +338,7 @@ sora-admin --config config.toml tls cache
 sora-admin --config config.toml tls clean --dry-run
 ```
 
-`tls cache` copies the certificates from S3 to this node's local directory, for example on a new node. To delete one certificate, use `tls delete --key` with the full key from `tls list --details`; `--domain` does not remove it from S3. See [Let's Encrypt setup](Setup-Lets-Encrypt).
+`tls cache` copies the certificates from S3 to this node's local directory, for example on a new node. To delete a domain's certificates, use `tls delete --domain`; to delete one key, use `tls delete --key` with the full key from `tls list --details`. See [Let's Encrypt setup](Setup-Lets-Encrypt).
 
 ## Config and database
 
@@ -350,7 +349,7 @@ sora-admin --config config.toml config validate
 sora-admin --config config.toml config dump --format json
 ```
 
-`validate` exits `1` on errors. `dump` prints the configuration with defaults applied; most secrets are masked, but not all of them, so treat the output as secret. See [Configuration Overview](Configuration-Overview).
+`validate` exits `1` on errors. `dump` prints the configuration with defaults applied and secrets masked. See [Configuration Overview](Configuration-Overview).
 
 ### Database migrations
 
@@ -359,7 +358,7 @@ sora-admin --config config.toml migrate version
 sora-admin --config config.toml migrate up
 ```
 
-`version` is safe while servers run. Stop the servers before `up`, `down` or `force`. `down` drops schema objects and their data, without asking. The `[database.write]` section must set `port`, and its first host must not include a port. See [Upgrades and Migrations](Upgrades-and-Migrations).
+`version` is safe while servers run. Stop the servers before `up`, `down` or `force`. `down` drops schema objects and their data, without asking. See [Upgrades and Migrations](Upgrades-and-Migrations).
 
 ## Moving mail in and out
 
@@ -378,9 +377,6 @@ The step-by-step migration is in [Migrate from Dovecot](Setup-Migrate-from-Dovec
 |---|---|---|
 | `ERROR: --config flag is required` | No `--config`, or written as `-config`. | Use `--config PATH`, with two dashes. |
 | `admin_cli.addr not configured in config.toml` | An Admin API command without `[admin_cli]`. | Add `[admin_cli] addr` and `api_key`. |
-| `No http_admin_api server found in config` | `affinity` with a config that has no Admin API server block. | Use the config file of a node that runs the Admin API. |
 | `Connection tracking not available (requires cluster mode)` | The Admin API node does not track connections. | Point `[admin_cli] addr` at an Admin API on a node with IMAP, POP3 or ManageSieve servers, or with proxies in a cluster. |
-| `cache base path cannot be empty` | `[local_cache] path` is not set in the file. | Set it to the server's cache path. |
-| `invalid port ":<nil>"` from `migrate` | `[database.write] port` is not set. | Set `port`, and list the host without a port. |
 | Logins fail after `accounts create --password-hash` | The hash is in a scheme Sora cannot verify. | Reset the password with `accounts update --password`. |
 | `cannot change the primary identity to a different domain` | The account has mail stored under the current domain. | Keep the primary in the same domain. |

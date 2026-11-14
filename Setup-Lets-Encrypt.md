@@ -1,4 +1,4 @@
-This page sets up automatic TLS certificates from Let's Encrypt for Sora's mail ports: first on a single node, then across several nodes in a cluster. It covers the S3 bucket the certificates live in, port 80, the systemd change the local certificate copy needs, getting the first certificate, how to check each part, and how renewal works. [TLS configuration](Config-TLS) lists every key, and the full reference is [TLS.md](https://github.com/migadu/sora/blob/main/docs/TLS.md).
+This page sets up automatic TLS certificates from Let's Encrypt for Sora's mail ports: first on a single node, then across several nodes in a cluster. It covers the S3 bucket the certificates live in, port 80, the directory for the local certificate copy, getting the first certificate, how to check each part, and how renewal works. [TLS configuration](Config-TLS) lists every key, and the full reference is [TLS.md](https://github.com/migadu/sora/blob/main/docs/TLS.md).
 
 ## What you get
 
@@ -28,27 +28,17 @@ Sora does not create the bucket; it must exist before Sora starts. With the AWS 
 aws s3 mb s3://example-sora-certs --region us-east-1
 ```
 
-Sora signs its S3 requests for region `us-east-1`. On AWS, create the bucket there. Other S3-compatible stores have their own tools; use those.
+On AWS, set `region` in `[tls.letsencrypt.s3]` (step 3) to the bucket's region. Other S3-compatible stores have their own tools; use those.
 
 ### Step 2: make the certificate directory writable
 
-Sora keeps a copy of every certificate in `/var/lib/sora/certs`. The shipped systemd unit makes the file system read-only except `/var/spool/sora`, `/var/cache/sora` and `/var/log/sora`, so allow this directory too:
+Sora keeps a copy of every certificate in `/var/lib/sora/certs`. The shipped systemd unit makes the file system read-only except `/var/spool/sora`, `/var/cache/sora`, `/var/lib/sora` and `/var/log/sora`. Create the directory for the `sora` user:
 
 ```sh
 sudo install -d -o sora -g sora -m 700 /var/lib/sora/certs
-sudo systemctl edit sora
 ```
 
-In the editor, add:
-
-```ini
-[Service]
-ReadWritePaths=/var/lib/sora
-```
-
-Save and close; `systemctl edit` reloads systemd for you. The directory must exist before Sora starts, or systemd refuses to start the service.
-
-Without this step Sora still works, but logs `Cannot create certificate fallback directory - degrading to S3-only` and reads S3 on every handshake for a certificate it does not hold in memory. (Instead of the drop-in you can set `fallback_dir = "/var/cache/sora/certs"`, which is already writable.)
+Without this step Sora still works, but logs `Cannot create certificate fallback directory - degrading to S3-only` and reads S3 on every handshake for a certificate it does not hold in memory.
 
 ### Step 3: configure Sora
 
@@ -67,11 +57,12 @@ storage_provider = "s3"
 [tls.letsencrypt.s3]
 bucket = "example-sora-certs"
 endpoint = "s3.amazonaws.com"
+region = "us-east-1"
 access_key = "EXAMPLEACCESSKEY"
 secret_key = "EXAMPLESECRETKEY"
 ```
 
-Then make your client-facing listeners use it. They need `tls = true` and **no** `tls_cert_file` or `tls_key_file`: on some listener types a file pair would win over Let's Encrypt.
+Then make your client-facing listeners use it. They need `tls = true` and **no** `tls_cert_file` or `tls_key_file`: give each listener one certificate source.
 
 ```toml
 [[server]]
@@ -106,7 +97,7 @@ Keep the other keys these blocks already have. Notes:
 - List in `domains` every name your clients use. A client that asks for a name not in the list fails the handshake. If some clients use `imap.example.com`, add it (and its DNS record): Sora gets one certificate per name.
 - Clients that send no name at all get the certificate for the first entry of `domains`, or for `default_domain` if you set it.
 - If your store rejects the server-side encryption header (MinIO without a KMS does), add `server_side_encryption = ""` to `[tls.letsencrypt.s3]`.
-- Set both `access_key` and `secret_key`. Without them Sora sends unsigned requests, which a private bucket refuses; it does not read environment variables, the shared AWS config or an instance role.
+- Set both `access_key` and `secret_key`, or leave both out to use the AWS default credentials (environment variables, the shared AWS config or an instance role).
 
 ### Step 4: open port 80
 
@@ -189,7 +180,7 @@ How it works:
 - Only the **leader**, the node with the smallest `node_id`, orders and renews certificates. The others refuse to talk to Let's Encrypt.
 - Every node serves port 80, and any of them can answer the challenge: the leader puts the token in the bucket and the others read it from there. DNS for the name may point at any node, or at a load balancer that forwards port 80 to the nodes.
 - Every node reads certificates from the bucket and keeps its own local copy.
-- On nodes with a database, a claim in PostgreSQL makes sure only one node orders a new certificate for a name, even if a network split gives each side a leader.
+- On nodes with a database, a claim in PostgreSQL makes sure only one node orders or renews a certificate for a name, even if a network split gives each side a leader.
 
 ### Steps
 
@@ -215,12 +206,10 @@ How it works:
 
 You do not need to do anything, but it helps to know how it works:
 
-- A node renews a certificate it has served, starting about 30 days before expiry (with a random delay of up to an hour). `renew_before` changes this; values above 30 days count as 30 days.
+- Renewal is armed at startup for every name in `domains`, whether or not a client has used it yet. It starts about 30 days before expiry (with a random delay of up to an hour). `renew_before` changes this; values above 30 days count as 30 days.
 - The new certificate is used from the next connection. Open connections keep the old one. No restart.
 - A failed renewal is retried every 30 to 60 minutes while the old certificate stays valid.
 - In a cluster, the leader renews and writes to the bucket. The other nodes' own renewal attempts are refused; within `sync_interval` they copy the new certificate from the bucket to their local directory, and switch to it at their next attempt.
-
-One catch: a node only runs a renewal timer for a name it has served since it started. If the leader never receives connections for a name (because DNS or a load balancer sends that name's clients to other nodes), it never renews it. After restarting the leader, connect to it once for each such name with the `openssl s_client` command above, or let some traffic for every name reach it.
 
 Watch the expiry dates with `sora-admin tls list --details`, or with an external check on port 993.
 
@@ -232,17 +221,16 @@ Watch the expiry dates with `sora-admin tls list --details`, or with an external
 | Sora exits with `failed to verify S3 bucket access` | The bucket is missing, the endpoint is wrong, or the credentials cannot reach it. | Create the bucket; check `endpoint` and keys. |
 | Sora exits with `only storage_provider='s3' is currently supported` | `storage_provider` is missing. | Add `storage_provider = "s3"`. |
 | Sora exits with `unknown TLS provider` | `provider` is missing or misspelt. | `provider = "letsencrypt"`. |
-| systemd fails to start Sora after step 2 | `/var/lib/sora` does not exist. | Create it as in step 2. |
-| Log: `Cannot create certificate fallback directory - degrading to S3-only` | The directory is not writable under the systemd unit. | Step 2. |
+| Log: `Cannot create certificate fallback directory - degrading to S3-only` | The directory cannot be created or written by the `sora` user. | Step 2. |
 | Log: `S3-Cache: Failed to upload certificate to S3` | The store rejects writes, often the encryption header. | `server_side_encryption = ""` for stores without encryption support. |
 | `curl -sI http://mail.example.com/` gets no answer or another server's | Port 80 is blocked, or DNS points elsewhere. | Fix the firewall or DNS; Let's Encrypt cannot validate until it works. |
 | Handshake fails; log `TLS: Rejected certificate request for unconfigured domain` | The client asked for a name not in `domains`. | Add the name to `domains` and DNS, restart. |
 | Log: `TLS: Failed to get certificate` with a Let's Encrypt error | Validation failed (DNS, port 80) or a rate limit. | Read the error; fix DNS or port 80; wait out rate limits. |
 | Log: `TLS: Domain marked as rate-limited` | Let's Encrypt refused with a rate limit. The node orders nothing for that name until the time Let's Encrypt gave. | Wait, and fix what made the orders fail. |
-| In a cluster, the certificate works on one node and fails on the others | The leader holds it only locally: its S3 write failed, and Sora retries it only once, 30 seconds later. | Fix the S3 write (see above). Then copy the leader's files from `/var/lib/sora/certs` into the bucket under their S3 names (`autocert/cert-` plus the SHA-256 of the file name, see [TLS.md](https://github.com/migadu/sora/blob/main/docs/TLS.md#storage-in-s3)), or wait for the leader's next renewal. |
+| In a cluster, the certificate works on one node and fails on the others | The leader holds it only locally because its S3 writes fail. | Fix the S3 write (see above); the leader keeps retrying and then stores the certificate in the bucket. |
 | In a cluster, handshakes for a new name fail on every node | Nobody has connected to the leader with that name yet, or the leader does not run Let's Encrypt. | Part 2, steps 2 and 5. |
 | Non-leader nodes still serve an old certificate after the leader renewed | `sync_interval = "0"`. | Remove it; the default is `5m`. |
-| A client still uses a certificate you put in `tls_cert_file` | On `lmtp`, `managesieve` and the proxies, per-listener files win over Let's Encrypt. | Remove `tls_cert_file` and `tls_key_file` from those blocks. |
+| A listener does not serve the certificate you expect | Its block has `tls_cert_file` and `tls_key_file` as well as the Let's Encrypt certificate; Sora uses one and warns at startup about the other. | Use one source per listener: remove `tls_cert_file` and `tls_key_file` from that block. |
 
 ## Related pages
 

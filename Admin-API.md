@@ -29,8 +29,8 @@ The key opens every endpoint: there are no read-only keys or per-endpoint rights
 - Set `allowed_hosts` to the addresses of the machines that call it. Use IP addresses or CIDR
   blocks; host names never match.
 - Use `tls = true` when calls cross a network you do not control (see [TLS configuration](Config-TLS)).
-- Do not put a load balancer that sends PROXY protocol headers in front of it: the Admin API
-  does not read them.
+- If a load balancer in front of it sends PROXY protocol headers, set `proxy_protocol = true`
+  and list the load balancer in `[servers] trusted_networks`.
 
 ### Set up your shell
 
@@ -65,11 +65,7 @@ the Admin API can answer them. Some requests act on the node that answers:
 | Deliver a message | An IMAP, POP3 or LMTP server (it uses that server's upload queue) |
 | Cache statistics and purge | An IMAP, POP3 or LMTP server (the cache lives there) |
 | Proxy backend health | Proxy servers |
-| Affinity | `[cluster]` enabled |
-
-On a node with only the Admin API, deleting an account or changing a password still works,
-but no open session is closed and no proxy forgets its cached login. Run the Admin API on your
-mail nodes, or call a kick on each of them.
+| Affinity | `[cluster]` enabled, with `[cluster.affinity] enabled = true` |
 
 ## Accounts
 
@@ -91,8 +87,8 @@ Sora hashes the password with bcrypt. If you already have a hash, send `password
 instead of `password`. It is stored as given, so it must be in a scheme Sora can check (see
 [Authentication](Authentication)).
 
-If the address already exists, the answer is `500 Failed to create account`, not `409`. When
-your script needs to know, ask first:
+If the address already exists, the answer is `409`. To check an address without creating
+anything:
 
 ```bash
 curl -s -H "Authorization: Bearer $API_KEY" $SORA_ADMIN/admin/accounts/alice@example.com/exists
@@ -136,8 +132,8 @@ curl -s -X PUT $SORA_ADMIN/admin/accounts/alice@example.com \
 
 This changes the password of the address in the path only. Other addresses of the account
 keep theirs. The old password stops working at the next login: Sora drops the account's
-cached logins on this node and, in a cluster, on the others. Sessions already open stay open;
-disconnect the user (below) if they must sign in again.
+cached logins on every node. Sessions already open stay open; disconnect the user (below) if
+they must sign in again.
 
 ### Add or remove an address
 
@@ -290,8 +286,7 @@ curl -s -H "Authorization: Bearer $API_KEY" $SORA_ADMIN/admin/connections/user/a
 ```
 
 Each entry is an account on one server of this node, with `local_count` (sessions here) and
-`total_count` (including other cluster nodes, for proxies in a cluster). The numbers in
-`/admin/connections/stats` count accounts, not sessions.
+`total_count` (including other cluster nodes, for proxies in a cluster).
 
 ### Disconnect a user
 
@@ -325,12 +320,12 @@ curl -s -H "Authorization: Bearer $API_KEY" $SORA_ADMIN/admin/health/overview
 ```
 
 Each node with a database writes its checks (database, S3, cache, relay queue and others)
-under its host name. Look at one host, or at one component's history:
+under its host name. Look at one host, or at one component:
 
 ```bash
 curl -s -H "Authorization: Bearer $API_KEY" $SORA_ADMIN/admin/health/servers/mail1
 curl -s -H "Authorization: Bearer $API_KEY" \
-  "$SORA_ADMIN/admin/health/servers/mail1/components/s3_storage?history=true&limit=20"
+  $SORA_ADMIN/admin/health/servers/mail1/components/s3_storage
 ```
 
 A node that stops reporting keeps its last state, so check `last_check` too. For alerting,
@@ -342,11 +337,11 @@ New mail is uploaded to S3 in the background. To see the backlog for the whole s
 
 ```bash
 curl -s -H "Authorization: Bearer $API_KEY" \
-  "$SORA_ADMIN/admin/uploader/status?max_attempts=20&show_failed=true"
+  "$SORA_ADMIN/admin/uploader/status?show_failed=true"
 ```
 
-Pass your `[uploader] max_attempts` as `max_attempts`; the API assumes 5 otherwise. The answer
-uses Go field names: `TotalPending`, `TotalPendingSize`, `FailedUploads`, `OldestPending`.
+Uploads that reached your `[uploader] max_attempts` count as failed. The answer uses Go field
+names: `TotalPending`, `TotalPendingSize`, `FailedUploads`, `OldestPending`.
 A growing `OldestPending` age means uploads are stuck; see [Mail Storage](Mail-Storage).
 
 ### See blocked addresses
@@ -411,10 +406,8 @@ What each right letter means, and the same-domain rule: [Shared Mailboxes](Share
 | `403 {"error":"Host not allowed"}` | Your address is not in `allowed_hosts`, or the entry is a host name. | Add the caller's IP or CIDR. |
 | `403 {"error":"Invalid API key"}` | Wrong key, or a reload changed it. | Check `api_key`; after SIGHUP the file's key is used. |
 | `405 Method not allowed` on `GET /admin/accounts` | There is no "list all accounts" call. | Use `/admin/usage/accounts` or `/admin/domains/{domain}/accounts`. |
-| `500 Failed to create account` | Usually the address already exists or is in its deletion grace period. | Check with `/exists`; restore or purge the old account. |
+| `409` or `400` when creating an account | The address already exists, or belongs to an account in its deletion grace period. | Check with `/exists`; restore or purge the old account. |
 | `400 user_email is required for kick operation` | The body used `email`. | Send `user_email`. |
-| Delivery fails with `Mail delivery not configured: uploader not available` | The node has no IMAP, POP3 or LMTP server. | Call a mail node. |
-| `503 Cache not available` | Same reason. | Call a mail node. |
-| `/admin/auth-cache/stats` closes the connection with no answer | `[auth_cache]` is not enabled on that node. | Ask a proxy node that has it. |
-| Affinity calls answer `success` but nothing changes | `[cluster]` is not enabled, so there is no affinity table. | Affinity needs a cluster: see [Clustering](Clustering). |
+| `503 Cache not available` | The node has no IMAP, POP3 or LMTP server. | Call a mail node. |
+| `503 Affinity manager not enabled on this server` | `[cluster]` or `[cluster.affinity]` is not enabled, so there is no affinity table. | Affinity needs a cluster with its affinity store: see [Clustering](Clustering). |
 | A purged account still shows `purge_requested_at` after minutes | No node with S3 is running the purge worker, or purges keep failing. | Check the logs of the mail nodes and the `sora_account_purge_oldest_pending_seconds` metric. |

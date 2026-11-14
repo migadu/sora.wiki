@@ -47,14 +47,7 @@ Other keys of these blocks are on [Protocol Servers configuration](Config-Protoc
 
 Either way, a listener is only encrypted when its block says `tls = true`. Enabling `[tls]` does not turn on TLS anywhere by itself.
 
-Pick one source per listener. If you set both, listener types disagree on which wins:
-
-| Listener type | Serves |
-|---|---|
-| `imap`, `pop3` | The global certificate. The files are ignored, with a warning. |
-| `http_user_api` | The global certificate. The files are ignored, without a warning. |
-| `lmtp`, `managesieve`, and all proxies (`imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `lmtp_proxy`, `user_api_proxy`) | The listener's own files. |
-| `http_admin_api` | With `provider = "file"`, its own files. With Let's Encrypt, the Let's Encrypt certificate for clients that send a server name and its own files for those that do not. |
+Pick one source per listener. If you set both, Sora uses one of them and logs a startup warning naming the one it does not use.
 
 A listener with `tls = true` and no certificate from either source stops Sora at startup. It never falls back to plaintext.
 
@@ -68,7 +61,7 @@ These go in a `[[server]]` block.
 | `tls_use_starttls` | Boolean | `false` | With `tls = true`: a plaintext port that offers STARTTLS, instead of implicit TLS. |
 | `tls_cert_file` | String | None | PEM certificate for this listener, followed by its intermediate chain. |
 | `tls_key_file` | String | None | PEM private key for this listener. |
-| `tls_verify` | Boolean | `false` | Demands client certificates on some listener types. Leave it off. See below. |
+| `tls_verify` | Boolean | `false` | Demands client certificates. Leave it off. See below. |
 | `tls_default_domain` | String | None | With Let's Encrypt: the name used for clients that send no server name on this listener. |
 | `insecure_auth` | Boolean | `false` | Allows password logins before encryption on a `tls = true` listener. See below. |
 
@@ -84,7 +77,7 @@ The `metrics` listener is always plain HTTP; `tls = true` there only logs a warn
 
 `tls_use_starttls` works on `imap`, `pop3`, `lmtp`, `managesieve` and their four proxies. The HTTP listeners only do HTTPS; on them the key is ignored with a warning. A listener does one mode; to serve 993 and 143, write two blocks with different `name` and `addr`, as in the example.
 
-On the IMAP, POP3 and ManageSieve servers and on the mail proxies, a client that talks plaintext to an implicit-TLS port, or starts TLS on a plaintext port, gets a one-line error naming the problem and is disconnected.
+A client that talks plaintext to an implicit-TLS port (IMAP, POP3, ManageSieve and LMTP servers, and the mail proxies), or starts TLS on a plaintext port (IMAP, POP3 and ManageSieve servers, and the mail proxies), gets a one-line error naming the problem and is disconnected.
 
 ### Plaintext logins: `insecure_auth`
 
@@ -97,14 +90,7 @@ Keep `insecure_auth = false` on anything clients reach from the internet. [Secur
 
 ### `tls_verify`
 
-`tls_verify` is about **client** certificates (mutual TLS), not about Sora's own certificate. What it does depends on the listener:
-
-| Listener | `tls_verify = true` |
-|---|---|
-| `imap`, `pop3`, `lmtp`, `managesieve` | Nothing. |
-| Proxies with their own `tls_cert_file`/`tls_key_file` | Every client must present a certificate. Ordinary mail clients cannot connect. |
-| Proxies using the global `[tls]` certificate | Nothing. |
-| `http_admin_api`, `http_user_api` | Every client must present a certificate. |
+`tls_verify` is about **client** certificates (mutual TLS), not about Sora's own certificate. With `tls_verify = true`, every client of that listener must present a certificate, on every listener type and with either certificate source. Ordinary mail clients send none and cannot connect.
 
 A client certificate must chain to the host's system root certificates; there is no setting for a private client CA. Leave `tls_verify = false` on every listener that mail clients use. Do not confuse it with `remote_tls_verify`, which checks the backends' certificates.
 
@@ -142,10 +128,10 @@ storage_provider = "s3"
 | `domains` | Array of strings | None | Every name clients connect with. Exact names; no wildcards. Required. |
 | `default_domain` | String | First entry of `domains` | Name used for clients that send no SNI. Must be in `domains`. |
 | `storage_provider` | String | None | Must be `"s3"`. Required: an empty or other value stops startup. |
-| `renew_before` | Duration | 30 days for 90-day certificates | How long before expiry to renew. Use hours: `"720h"`. Days (`"30d"`) are not accepted here. Values above 30 days count as 30 days. |
+| `renew_before` | Duration | 30 days for 90-day certificates | How long before expiry to renew, such as `"720h"` or `"30d"`. Values above 30 days count as 30 days. |
 | `enable_fallback` | Boolean | `true` | Keep a local copy of every certificate in `fallback_dir`. |
 | `fallback_dir` | String | `"/var/lib/sora/certs"` | Directory for that local copy. Created if missing. |
-| `sync_interval` | Duration | `"5m"` | How often to refresh the local copy from S3. `"0"` turns it off. Use Go units (`"5m"`, `"1h"`). |
+| `sync_interval` | Duration | `"5m"` | How often to refresh the local copy from S3. `"0"` turns it off. |
 
 Notes:
 
@@ -154,7 +140,7 @@ Notes:
 - Sora always uses Let's Encrypt's production service. There is no staging setting.
 - An invalid `renew_before` or `sync_interval` stops startup.
 - Keep `enable_fallback = true`. Without the local copy, handshakes read S3 and fail while S3 is down.
-- Make sure `fallback_dir` is writable. With the shipped systemd unit it is not, unless you add it to `ReadWritePaths`; see [Let's Encrypt setup](Setup-Lets-Encrypt#step-2-make-the-certificate-directory-writable). Sora logs an error and runs from S3 alone if it cannot create the directory.
+- Make sure `fallback_dir` is writable by the `sora` user. The shipped systemd unit allows writes under `/var/lib/sora`; a directory elsewhere must be added to `ReadWritePaths`. See [Let's Encrypt setup](Setup-Lets-Encrypt#step-2-make-the-certificate-directory-writable). Sora logs an error and runs from S3 alone if it cannot create the directory.
 - In a cluster, keep `sync_interval` on. It is how nodes other than the leader pick up renewed certificates.
 
 ## `[tls.letsencrypt.s3]`
@@ -174,24 +160,25 @@ secret_key = "EXAMPLESECRETKEY"
 | `bucket` | String | None | The bucket. It must exist before Sora starts. Required. |
 | `endpoint` | String | `"s3.amazonaws.com"` | The S3 endpoint, with or without `https://`. |
 | `disable_tls` | Boolean | `false` | Use `http://` when `endpoint` has no scheme. For a local MinIO. |
+| `region` | String | None | The region requests are signed for. |
 | `access_key` | String | None | Static credentials. Used only if `secret_key` is set too. |
-| `secret_key` | String | None | Static credentials. Set both keys: without them Sora sends unsigned requests, and it does not read environment variables, the shared AWS config or an instance role. |
+| `secret_key` | String | None | Static credentials. Used only if `access_key` is set too. Without both, Sora uses the AWS default credentials: environment variables, the shared AWS config or an instance role. |
 | `server_side_encryption` | String | `"AES256"` | Encryption asked of the store on every write: `"AES256"`, `"aws:kms"`, or `""` for none. |
 | `server_side_encryption_kms_key_id` | String | None | The KMS key, required with `"aws:kms"`. |
-| `debug` | Boolean | `false` | Has no visible effect. |
+| `debug` | Boolean | `false` | Logs the S3 client's requests and responses. |
 
 Notes:
 
 - At startup Sora checks the bucket. If it is missing or unreachable, Sora stops with `failed to verify S3 bucket access`.
 - Every object holds a private key, so Sora asks for encryption at rest by default. If your store rejects the encryption header (for example MinIO without a KMS), set `server_side_encryption = ""`; otherwise every certificate write fails.
-- The client signs requests for region `us-east-1` and uses path-style URLs. There is no `region` key. A store that checks the region in the signature refuses other regions; on AWS, put the bucket in `us-east-1`.
+- The client uses path-style URLs and signs its requests for `region`.
 - The credentials need to check the bucket and to get, put and delete objects under `autocert/`.
 
 ## Changing certificates and settings
 
 - **Let's Encrypt** renews by itself, before expiry, and switches to the new certificate without a restart. See [Let's Encrypt setup](Setup-Lets-Encrypt#renewal).
 - **Certificate files** are read once at startup. A reload (`systemctl reload sora`) does not read them again. After replacing the files, restart Sora; with certbot, do it from a deploy hook.
-- Changing a TLS key in a `[[server]]` block and reloading logs `Config reload: server settings changed but require restart to take effect`. Changes to `[tls]` are neither applied nor reported by a reload. Restart in both cases.
+- Changing a TLS key in a `[[server]]` block and reloading logs `Config reload: server settings changed but require restart to take effect`. A reload reports changes to `[tls]` as requiring a restart too. Restart in both cases.
 
 ## Related pages
 

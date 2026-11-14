@@ -4,7 +4,7 @@ Short answers to the questions operators ask most while running Sora. Each answe
 
 ### Do I need a cluster for one server?
 
-No. The cluster is off by default, and one node needs nothing it provides. The cluster shares per-user connection counts, disconnect requests and user-to-backend affinity between several proxy nodes, and picks the one node that orders Let's Encrypt certificates. Login rate limits are not shared: each node keeps its own. See [Clustering](Clustering).
+No. The cluster is off by default, and one node needs nothing it provides. The cluster shares per-user connection counts, disconnect requests and user-to-backend affinity between several proxy nodes, and picks the one node that orders Let's Encrypt certificates. See [Clustering](Clustering).
 
 ### Do I need PostgreSQL and S3 even for a small server?
 
@@ -30,7 +30,7 @@ Run `systemctl reload sora`, which sends SIGHUP. Sora reopens its log file, read
 
 ### I reloaded, but my change did not take effect. Why?
 
-Most settings need a restart: listeners, TLS certificates, the database, S3, logging, the cache, the uploader, pools and the cluster. For many of them Sora logs `... requires restart to take effect` after the reload; for some it says nothing. A new `[[server]]` block is not started by a reload either. See [Configuration Overview](Configuration-Overview) for the full list.
+Most settings need a restart: listeners, TLS certificates, the database, S3, logging, the cache, the uploader, pools and the cluster. Sora logs `... requires restart to take effect` for each of them after the reload. A new `[[server]]` block is not started by a reload either. See [Configuration Overview](Configuration-Overview) for the full list.
 
 ### How do I check a config file before I restart?
 
@@ -39,10 +39,6 @@ Run `sora-admin --config /etc/sora/config.toml config validate`. It parses the f
 ### How do I change the log level?
 
 Set `[logging] level` to `debug`, `info`, `warn` or `error`, then restart. A reload only logs that the level changed. To trace one listener's protocol exchange instead, set `debug = true` in its `[[server]]` block and restart. See [Logging and Metrics configuration](Config-Logging-and-Metrics).
-
-### Sora says "database is required ... but not configured", but `[database.write]` is there. Why?
-
-Your section holds exactly `hosts = ["localhost"]`, `user = "postgres"` and `name = "sora_mail_db"`. Sora treats those built-in values as "no database", which is how proxy-only nodes run. Use your own database user or database name. See [Database configuration](Config-Database).
 
 ## Logs
 

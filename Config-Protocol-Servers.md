@@ -14,7 +14,7 @@ addr = ":993"
 tls = true
 ```
 
-- `type`, `name` and `addr` are required. A block missing any of them is **skipped without an error**, so check the startup log for each server's "listening" line.
+- `type`, `name` and `addr` are required.
 - `name` must be unique on the node. It appears in logs, in the `server_name` label of metrics, and in `sora-admin` connection listings. A reload matches blocks by name.
 - `addr` must be unique on the node. Use `host:port`, or `:port` for every interface.
 - Sub-settings use dotted keys, such as `timeouts.command_timeout = "30m"` or `limits.thread_max_messages = 50000`. In TOML, write all dotted keys of a block before any `[[server.client_filters]]` or `[server.lookup_cache]` header: keys after such a header belong to that sub-table.
@@ -30,7 +30,7 @@ trusted_networks = ["10.0.0.5/32", "10.0.0.6/32"]
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `trusted_networks` | list of CIDR | `[]` | The hosts allowed to tell Sora a client's real address, and to skip some limits. |
+| `trusted_networks` | list of CIDR | `[]` | The hosts allowed to tell Sora a client's real address, and to skip some limits. An entry that is neither an IP address nor a CIDR block stops startup. |
 
 On the protocol servers, a host in `trusted_networks` may:
 
@@ -99,12 +99,12 @@ At startup each server logs a line such as `IMAP server listening with TLS` with
 | `tls_use_starttls` | bool | `false` | With `tls = true`: a plaintext port that offers STARTTLS (STLS on POP3) instead of TLS from the first byte. Ignored, with a warning, without `tls = true`. |
 | `tls_cert_file`, `tls_key_file` | path | none | PEM files when you do not use the global `[tls]` section. |
 | `tls_default_domain` | string | none | Certificate name for clients that send no SNI, with the global `[tls]` section. |
-| `tls_verify` | bool | `false` | Has no effect: these servers never ask for client certificates. |
+| `tls_verify` | bool | `false` | Require a client certificate from every client. Mail clients send none; leave it off. |
 | `insecure_auth` | bool | `false` | Allow login before STARTTLS. Only matters on a STARTTLS listener. |
 
 Plaintext login is allowed whenever `tls = false`, whatever `insecure_auth` says. That suits a backend that only your proxies reach over a private network. Sora logs `plaintext authentication is allowed without TLS on a publicly reachable address` when such a listener binds to a public address. On a STARTTLS listener with `insecure_auth = false`, IMAP shows `LOGINDISABLED` and POP3 and ManageSieve refuse login until the client upgrades.
 
-When both the global `[tls]` section and per-server files are set, IMAP and POP3 use the global certificate, while LMTP and ManageSieve use the files. Everything else about certificates is on [TLS configuration](Config-TLS).
+Use one certificate source per server: the global `[tls]` section or the server's own files. When both are set, Sora uses one of them and logs a startup warning naming the other. Everything else about certificates is on [TLS configuration](Config-TLS).
 
 ## PROXY protocol
 
@@ -120,13 +120,13 @@ Turn this on when a load balancer such as HAProxy, or a Sora proxy with `remote_
 | Key | Type | Default | Applies to | Meaning |
 |---|---|---|---|---|
 | `max_connections` | int | `0` (no limit); LMTP `1000` | all | Open connections on this listener. |
-| `max_connections_per_ip` | int | `0` (no limit) | IMAP, POP3, ManageSieve | Open connections from one address. Hosts in `trusted_networks` are exempt. Off when `proxy_protocol = true`. LMTP ignores it. |
-| `max_connections_per_user` | int | `0` (no limit) | IMAP | Logged-in sessions of one account on this server. |
-| `max_connections_per_user_per_ip` | int | `0` (no limit) | IMAP | The same, from one address. |
+| `max_connections_per_ip` | int | `0` (no limit) | IMAP, POP3, ManageSieve | Open connections from one address. Hosts in `trusted_networks` are exempt. Off when `proxy_protocol = true`. |
+| `max_connections_per_user` | int | `0` (no limit) | IMAP, POP3, ManageSieve | Logged-in sessions of one account on this server. |
+| `max_connections_per_user_per_ip` | int | `0` (no limit) | IMAP, POP3, ManageSieve | The same, from one address. |
 
 - A connection over `max_connections` or `max_connections_per_ip` is closed at once, without a greeting.
-- On IMAP, a login over a per-user limit gets `NO [LIMIT] Maximum connections reached`. On POP3 and ManageSieve the per-user keys are only counted, not enforced.
-- The per-user limits on a backend count this one server only. Behind a proxy, the per-user-per-IP count sees the proxy's address, not the client's. Cluster-wide per-user limits belong on the proxies; see [Proxies and Pools configuration](Config-Proxies-and-Pools).
+- A login over a per-user limit is refused: IMAP answers `NO [LIMIT] Maximum connections reached`, POP3 and ManageSieve a temporary error (`-ERR [SYS/TEMP]`, `NO (TRYLATER)`).
+- The per-user limits on a backend count this one server only. On IMAP behind a proxy, the per-user-per-IP count uses the client's real address, as the proxy forwards it. Cluster-wide per-user limits belong on the proxies; see [Proxies and Pools configuration](Config-Proxies-and-Pools).
 - Set `max_connections` with your memory and file-descriptor limits in mind. A modest `max_connections_per_ip` (tens) catches a runaway client without hurting an office behind one address.
 
 The security side of these limits is on [Security Features](Security-Features).
@@ -135,10 +135,10 @@ The security side of these limits is on [Security Features](Security-Features).
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `timeouts.command_timeout` | duration | IMAP `30m`, POP3 `10m`, ManageSieve `3m` | How long a client may stay silent between commands. Not read by LMTP, which uses a fixed 5 minutes. |
-| `auth_idle_timeout` | duration | `2m` | How long a POP3 or ManageSieve client may stay silent before it logs in. Written at the top level of the block, not under `timeouts`. IMAP uses a fixed 30 seconds instead. |
-| `timeouts.absolute_session_timeout` | duration | `24h` | Longest session, however active. `"0"` removes the limit. Not read by LMTP. |
-| `timeouts.min_bytes_per_minute` | int | `0` (off) | Slow-client guard; see below. Not read by LMTP. |
+| `timeouts.command_timeout` | duration | IMAP `30m`, POP3 `10m`, ManageSieve `3m` | How long a client may stay silent between commands. |
+| `auth_idle_timeout` | duration | `2m` | How long an IMAP, POP3 or ManageSieve client may stay silent before it logs in. Written at the top level of the block, not under `timeouts`. |
+| `timeouts.absolute_session_timeout` | duration | `24h` | Longest session, however active. `"0"` removes the limit. |
+| `timeouts.min_bytes_per_minute` | int | `0` (off) | Slow-client guard; see below. |
 
 Advice:
 
@@ -178,7 +178,7 @@ A command that runs out of time is cancelled and gets a temporary error, usually
 
 These apply to IMAP, POP3 and ManageSieve; LMTP has no login. Startup fails if a master user name is set without its password. All of them are explained on [Authentication and Limits configuration](Config-Authentication-and-Limits) and [Authentication](Authentication).
 
-One trap: `lookup_cache` is on when you do not mention it. If you set any `lookup_cache` key, for example `lookup_cache.positive_ttl = "10m"`, also set `lookup_cache.enabled = true`, or the cache is turned off.
+`lookup_cache` is on when you do not mention it. Setting one of its keys, for example `lookup_cache.positive_ttl = "10m"`, keeps it on, with the defaults for the keys you leave out; `lookup_cache.enabled = false` turns it off.
 
 ## IMAP keys
 
@@ -266,7 +266,7 @@ How matching works:
 Things to know about `disabled_caps` and `disable_caps`:
 
 - Only capabilities Sora lists itself can be removed: for example `IDLE`, `CONDSTORE`, `QRESYNC`, `ESEARCH`, `SORT`, `MOVE`, `NOTIFY`, `METADATA`, `LITERAL+`, `BINARY`, `PREVIEW`, `IMAP4rev2`. The full list is in [PROTOCOLS.md](https://github.com/migadu/sora/blob/main/docs/PROTOCOLS.md). `STARTTLS`, `LOGINDISABLED`, `AUTH=PLAIN`, `SASL-IR`, `UNSELECT`, `ENABLE`, `UTF8=ACCEPT`, `LIST-EXTENDED`, `ACL` and `APPENDLIMIT` cannot be removed.
-- IMAP4rev2 includes `IDLE`, `ESEARCH`, `MOVE`, `NAMESPACE`, `UIDPLUS` and several others. A **client filter** that removes one of these also removes `IMAP4rev2` for that client, so it really loses the feature. **`disabled_caps` does not**: to hide one of these from everyone, list `IMAP4rev2` too, for example `disabled_caps = ["IMAP4rev2", "IDLE"]`.
+- IMAP4rev2 includes `IDLE`, `ESEARCH`, `MOVE`, `NAMESPACE`, `UIDPLUS` and several others. Removing one of these, with `disabled_caps` or with a client filter, also removes `IMAP4rev2`, so the client falls back to IMAP4rev1 and really loses the feature.
 - Never remove both `IMAP4rev1` and `IMAP4rev2`.
 
 `additional_caps` exists for clients that switch features on by vendor token. For example, eM Client shows custom keywords as tags only for servers it believes are IceWarp, and `additional_caps = ["X-ICEWARP-SERVER"]` makes it believe so. Every client sees the token, so use it sparingly. Behind a proxy, set it on both the proxy and the backend blocks: the proxy shows its own before login, the backend's after.
@@ -299,7 +299,7 @@ Advice:
 
 - Bind LMTP to a private or loopback address and keep it off the internet. Who may deliver is decided by `[servers] trusted_networks` (see above).
 - Keep `max_message_size` at or above your MTA's own size limit, or the MTA accepts mail that Sora then refuses.
-- The LMTP server does not read `command_timeout`, `absolute_session_timeout`, `min_bytes_per_minute`, `auth_idle_timeout`, `session_memory_limit`, `max_connections_per_ip`, the per-user limits or any login key. Its idle timeout is a fixed 5 minutes, and a whole message must arrive within 5 minutes.
+- LMTP has no login, so it reads no login key. Its idle timeout of 5 minutes applies to each read, so a large message that keeps arriving is not cut off.
 - `debug = true` logs each message's headers before Sieve runs. Use it only to debug filters.
 
 Sieve itself is configured in `[sieve]`; see [Config Sieve, Relay and Sharing](Config-Sieve-Relay-and-Sharing). Postfix setup is on [Postfix Delivery setup](Setup-Postfix-Delivery).
@@ -310,7 +310,7 @@ Sieve itself is configured in `[sieve]`; see [Config Sieve, Relay and Sharing](C
 |---|---|---|---|
 | `max_script_size` | size | `16kb` | Largest Sieve script a client may upload. Advertised as `MAXSCRIPTSIZE`. |
 
-The Sieve extensions ManageSieve offers, and checks scripts against, come from `[sieve] enabled_extensions`. A `supported_extensions` key on a `managesieve` block is not read.
+The Sieve extensions ManageSieve offers, and checks scripts against, come from `[sieve] enabled_extensions`.
 
 ## Advanced
 
@@ -319,7 +319,6 @@ The Sieve extensions ManageSieve offers, and checks scripts against, come from `
 | `listen_backlog` | int | `1024` when `0` | Length of the kernel's queue of connections waiting to be accepted. Raise it (4096 or more) on busy servers, together with the kernel's own limit (`net.core.somaxconn` on Linux). |
 | `debug` | bool | `false` | IMAP: writes the protocol conversation to the log, with passwords masked but message content included. LMTP: logs message headers before Sieve. No effect on POP3 and ManageSieve. Keep it off in production. |
 | `limits.max_auth_errors` | int | | Not read by these servers; it applies to proxies. |
-| `timeouts.scheduler_shard_count` | int | | Not read. The timeout checker is tuned with `[timeout_scheduler] shard_count`; see [Logging and Metrics configuration](Config-Logging-and-Metrics). |
 
 For 30 seconds after an IMAP, POP3 or ManageSieve listener starts, it accepts at most one connection every 5 milliseconds, so a restart does not hit the database with every client at once. This is fixed.
 

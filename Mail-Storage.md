@@ -70,10 +70,10 @@ It uses AES-256-GCM. Know these limits before you turn it on:
 
 Each backend keeps a cache of message bodies on its own disk, so that opening a message does not always cost an S3 request. Nodes do not share caches.
 
-- **What goes in.** Every body the node uploads (whatever its size), and every body it read from S3 that is no larger than `max_object_size` (5 MB by default).
-- **How big it gets.** `capacity` (1 GB by default) is enforced by a purge that runs at startup and then every `purge_interval` (12 hours by default). Between purges the cache can grow past `capacity`, so leave room on the disk, or purge more often.
+- **What goes in.** Every body the node uploads or reads from S3 that is no larger than `max_object_size` (5 MB by default).
+- **How big it gets.** Sora keeps the cache within `capacity` (1 GB by default) as bodies are added. A purge also runs at startup and then every `purge_interval` (12 hours by default).
 - **What goes out.** The least recently used bodies, when the cache is over capacity. Bodies of deleted mail that nobody read for `orphan_cleanup_age` (30 days by default).
-- **Warmup.** When a user logs in over IMAP, Sora fetches the newest 50 messages of their INBOX into the cache in the background, at most once a day per account.
+- **Warmup.** When a user logs in over IMAP, Sora fetches the newest 50 messages of their INBOX into the cache in the background, at most once every `warmup_interval` (a day by default) per account.
 
 The cache is safe to lose. You can delete its directory while Sora is stopped; it refills from S3. Keep it on the same filesystem as the staging directory, so that a finished upload moves into the cache with a cheap rename instead of a copy.
 
@@ -248,6 +248,3 @@ Queued uploads belong to an instance ID that no running node uses, usually after
 
 **A deleted account's address cannot be used for a new account.**
 `an account with this email is in deletion grace period`: the soft-deleted account still reserves it. Wait until the cleanup worker removes the account, or purge it.
-
-**The cache disk is bigger than `capacity`.**
-The cache is trimmed only at each purge cycle (every 12 hours by default), and freshly uploaded bodies always go in. Lower `purge_interval` or leave more room on the disk.

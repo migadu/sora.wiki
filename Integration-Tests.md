@@ -31,16 +31,16 @@ A few tests outside `integration_tests/` also carry the build tag: in `db`, `pkg
 | `config` | `integration-tests-config` | Loading config files, IPv6 proxy addresses. |
 | `relay` | `integration-tests-relay` | The outbound relay client against an in-process SMTP server. No database. |
 | `cmd/sora-admin` | `integration-tests-sora-admin` | `sora-admin` import and export, ACLs, purges, mailbox commands. |
-| `delivery` | none | Delivery shared by LMTP and the admin API: Sieve, vacation claims, attachment keywords. |
-| `pools` | none | Starts the real `sora` binary from a config file with `[[pool]]` blocks. |
-| `tls` | none | TLS and STARTTLS on the LMTP and ManageSieve proxies. |
+| `delivery` | part of `integration-tests` | Delivery shared by LMTP and the admin API: Sieve, vacation claims, attachment keywords. |
+| `pools` | part of `integration-tests` | Starts the real `sora` binary from a config file with `[[pool]]` blocks. |
+| `tls` | part of `integration-tests` | TLS and STARTTLS on the LMTP and ManageSieve proxies. |
 
 ## Running the suite
 
 ### With make
 
 ```sh
-make integration-tests            # every target in the table, one after the other
+make integration-tests            # every package in the table, and every other integration-tagged package
 make integration-tests-quick      # the same, IMAP with -short, without slowloris
 make integration-tests-lmtp       # one area
 make integration-tests-lmtp RACE=1
@@ -50,7 +50,7 @@ Each target first resets the test database (except `relay`), then runs `go test 
 
 **The reset disconnects everyone using the database and drops its schema.** Do not start a make target while another test run, yours or a colleague's, uses the same database.
 
-`make integration-tests` does not run `delivery`, `pools`, `tls`, or the tagged tests outside `integration_tests/`. To run absolutely everything:
+`make integration-tests` also runs `delivery`, `pools`, `tls`, and the tagged tests outside `integration_tests/`. To run absolutely everything without make:
 
 ```sh
 go test -tags=integration -count=1 -timeout=40m ./...
@@ -169,11 +169,9 @@ A run that finishes in seconds instead of minutes is the usual sign.
 | `... no migration found for version N` | Another branch migrated this database to a version your tree lacks. Reset it (`make reset-test-db`) or use your own `SORA_TEST_DB_NAME`. |
 | `connection refused` on the first dial of a test | The server's listener was not up yet. Rerun the single test; if it passes alone, the test needs to wait for the port. |
 | `should have N item(s), but has N+1` on a list of accounts or similar | The test counts a shared table. Another package added a row meanwhile. Fix the test to look only for its own rows. |
-| `account already exists` | A test with a fixed address ran before on this database. Use a fresh database or a unique address. |
 | `panic: test timed out after 20m0s` | The package ran out of time. The goroutine dump after it shows the test that was running. |
 | `WARNING: DATA RACE` | A real data race, found by `-race`. The two stacks show the conflicting accesses. |
 | A failure in `TestConfigLoading` | It parses your local, git-ignored `config.toml`. Fix or move that file. |
-| `TestIMAP_MaildirImport_UIDStability` fails only with `SORA_TEST_DB_NAME` set | It runs `sora-admin` with `config-test.toml`, which always names `sora_test_db`. |
 
 ### Use the server's own log lines
 

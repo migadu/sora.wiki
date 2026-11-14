@@ -102,8 +102,6 @@ Do this when:
 - **your branch adds or changes a migration.** The tests migrate whatever database they connect to. If your branch migrates the shared database, other branches then find a schema version they do not have, and their tests fail with `no migration found for version N`.
 - **someone else is running tests at the same time** against the same PostgreSQL.
 
-One test does not follow the variable: `TestIMAP_MaildirImport_UIDStability` runs `sora-admin` with `config-test.toml`, which names `sora_test_db`. It fails when you use another database.
-
 ### Databases the tests create
 
 Tests that empty whole tables or drop the schema use a database of their own, named after the test database: `sora_test_db_migrations`, `sora_test_db_uploader` and `sora_test_db_admin` (or your `SORA_TEST_DB_NAME` with the same suffixes). They create it the first time. That is why the `postgres` role must be allowed to create databases.
@@ -114,22 +112,22 @@ Tests that empty whole tables or drop the schema use a database of their own, na
 make reset-test-db
 ```
 
-This disconnects everyone from `sora_test_db`, drops its schema and extensions, and creates an empty schema. The next test migrates it from scratch. The target hides the script's output and ignores its exit status, so a reset that could not connect looks like a success.
+This disconnects everyone from the test database (`sora_test_db`, or `SORA_TEST_DB_NAME` when set), drops its schema and extensions, and creates an empty schema. The next test migrates it from scratch. A reset that fails makes the target fail.
 
 Every `make integration-tests-<scope>` target (except `relay`) runs this reset first. So:
 
 - do not run a make target while another run uses the same database;
-- to reset your own database, pass its name to make as `DB_NAME`. The reset reads `DB_NAME`, not `SORA_TEST_DB_NAME`:
+- with `SORA_TEST_DB_NAME` set, the target resets and tests your own database, and leaves the shared one alone:
 
 ```sh
-SORA_TEST_DB_NAME=sora_test_db_mybranch make integration-tests-imap DB_NAME=sora_test_db_mybranch
+SORA_TEST_DB_NAME=sora_test_db_mybranch make integration-tests-imap
 ```
 
 ## Results you should not trust
 
 - **A fast `ok`.** If PostgreSQL is not reachable, or `sora_test_db` does not exist, the integration tests skip themselves and `go test` still prints `ok`. Run with `-v` and count: `grep -c '^--- PASS'` and `grep -c '^--- SKIP'`. Look for `Database unavailable, skipping integration test`.
 - **A cached `ok`.** Without `-count=1`, `go test` may reuse an old result, because it cannot see that the database changed. The Makefile always passes `-count=1`.
-- **A failure only on a well-used database.** Leftovers from earlier runs can trip tests that use fixed addresses or look at "the oldest N rows" of a whole table. Try a fresh database before you hunt for a regression.
+- **A failure only on a well-used database.** Leftovers from earlier runs can trip tests that look at "the oldest N rows" of a whole table. Try a fresh database before you hunt for a regression.
 - **A timing failure on a busy machine.** Some tests wait for real timeouts. Rerun the single test before you assume it is broken.
 
 ## Benchmarks and fuzzing

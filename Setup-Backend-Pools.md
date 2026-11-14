@@ -243,7 +243,7 @@ What matters here:
 - **`remote_port` on every proxy.** The pool backends have no port, so each proxy adds its own. That is what lets two pool blocks serve four protocols.
 - **The pools carry the backend-leg settings.** `remote_use_proxy_protocol` is in the pool, not in the proxy block. A pool inherits nothing from the proxy blocks. Repeat in each pool whatever you need (TLS, `remote_use_xclient`, ...).
 - **A `[server.remote_lookup]` table under every proxy block.** Each table belongs to the `[[server]]` block above it. Without a default pool, Sora refuses to start a proxy that has no enabled lookup.
-- **No database.** This node runs only proxies and none sets `lookup_local_users`, so it never connects to PostgreSQL. That is fine: the API checks passwords. It also means no maintenance mode and no auth cache here, and no Admin API (which would need a database connection).
+- **No database.** Every proxy here checks users through the API and none sets `lookup_local_users`, so this node needs no `[database]` section: the API checks passwords. It also means no maintenance mode and no auth cache here, and no Admin API (which would need a database connection).
 - `user_not_found_response = "reject"` makes the LMTP proxy answer `550 5.1.1 User unknown` for an address your API answers `404`. Use `"tempfail"` (`450 4.1.1`) while your API's data is incomplete.
 
 Start the proxy:
@@ -275,7 +275,7 @@ shows `result="routed"` counts for `pool="pool-a"` and `pool="pool-b"`.
 
 **Delivery follows the pool.** Send mail to a `pool-b` user. The proxy logs `account lookup successful` and the message appears in that user's mailbox on `pool-b`.
 
-**The API being down is a temporary failure for mail.** Stop the API briefly and send a message: Postfix gets `451 4.4.3` and keeps the message. (Mail clients get a failed login meanwhile; see [Common problems](#common-problems).)
+**The API being down is a temporary failure.** Stop the API briefly and send a message: Postfix gets `451 4.4.3` and keeps the message. A login meanwhile gets `NO [UNAVAILABLE]`, which mail clients retry, and it does not count as a failed login.
 
 ## Moving from one pool to two
 
@@ -307,7 +307,7 @@ Two things to avoid:
 
 - **Maintenance mode.** Proxies read the maintenance list from their own database, and a backend checks its own. In this setup the proxies have none, so `sora-admin backends maintenance` does not redirect their traffic; a backend in maintenance only starts refusing new sessions itself after `refuse_after`, and clients see temporary failures until it is back. With proxies connected to one installation's database (as in step 4 above), maintenance works for that installation's backends only.
 - **No Admin API on the proxy node** without a database connection, so no `sora-admin health status --backends` there. Use the metrics: `sora_proxy_backend_connections_total{result="failure"}` and the `Backend marked unhealthy` log line.
-- **Affinity** needs a cluster of proxy nodes ([Cluster setup](Setup-Cluster)) and `enable_affinity = true`; it then works inside each pool. An affinity that points outside a user's pool is dropped at their next login.
+- **Affinity** needs a cluster of proxy nodes with `[cluster.affinity] enabled = true` ([Cluster setup](Setup-Cluster)) and `enable_affinity = true`; it then works inside each pool. An affinity that points outside a user's pool is dropped at their next login.
 
 ## Common problems
 
@@ -319,8 +319,7 @@ Two things to avoid:
 | Sora refuses to start: `backend ... already belongs to pool ...` | One host is in two pools, or once with and once without a port. | Each backend in one pool only. |
 | Sora refuses to start: `remotelookup.url must use https://` | The lookup URL is `http://` to a non-loopback host. | Serve the API over HTTPS. |
 | Login fails with `NO [UNAVAILABLE] Backend server temporarily unavailable`; log `No backend pool for route` | The API named a pool this proxy lacks, or named none with no default pool. | Fix the API answer, or add the pool to every proxy. |
-| Every login fails with `NO Authentication failed`; log `remotelookup transient error - service unavailable` | The API is down, slow (over `timeout`, default 5 seconds) or answering 5xx. The circuit breaker may be open (log `Circuit breaker state changed`). | Fix the API. Mail clients see a failed login, not a temporary error, and the failures count toward auth rate limits. |
+| Every login fails with `NO [UNAVAILABLE]`; log `remotelookup transient error - service unavailable` | The API is down, slow (over `timeout`, default 5 seconds) or answering 5xx. The circuit breaker may be open (log `Circuit breaker state changed`). | Fix the API. |
 | Every login fails; log `remotelookup returned invalid response` | The API answers `200` without `address` or `password_hash`, or with broken JSON. | Fix the answer. |
 | Logins to `pool-b` fail with `Backend server authentication failed` | `pool-b`'s backends have other `master_sasl_*` values than the proxy. | One master SASL credential for all pools. |
 | A user lands on the wrong installation | A proxy without pools got a `pool` answer and used `remote_addrs`. | Roll pools out to every proxy before the API names them. |
-| POP3 or ManageSieve logins reach port 143 | The API answers `"server": "host"` without a port, and `[server.remote_lookup] remote_port` is not set. A bare host gets 143 whatever the protocol. | Answer `host:port`, set `remote_port` in that proxy's `[server.remote_lookup]`, or use pools. |
