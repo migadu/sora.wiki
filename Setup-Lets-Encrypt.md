@@ -106,7 +106,7 @@ Keep the other keys these blocks already have. Notes:
 - List in `domains` every name your clients use. A client that asks for a name not in the list fails the handshake. If some clients use `imap.example.com`, add it (and its DNS record): Sora gets one certificate per name.
 - Clients that send no name at all get the certificate for the first entry of `domains`, or for `default_domain` if you set it.
 - If your store rejects the server-side encryption header (MinIO without a KMS does), add `server_side_encryption = ""` to `[tls.letsencrypt.s3]`.
-- Without `access_key` and `secret_key`, Sora uses the AWS default credentials: environment variables, the shared config file, or the instance role.
+- Set both `access_key` and `secret_key`. Without them Sora sends unsigned requests, which a private bucket refuses; it does not read environment variables, the shared AWS config or an instance role.
 
 ### Step 4: open port 80
 

@@ -209,7 +209,7 @@ max_total_size = 1048576
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `max_entry_size` | int (bytes) | `65536` | Largest single value. |
+| `max_entry_size` | int (bytes) | `65536` | Largest single value. Over IMAP, a value sent as a literal is also limited to 4096 bytes, so larger values cannot be set that way. |
 | `max_entries_per_mailbox` | int | `100` | Most entries on one folder. If `0`, folder entries are limited by `max_entries_per_server` instead. |
 | `max_entries_per_server` | int | `50` | Most account-wide entries (the ones a client sets on the empty folder name). |
 | `max_total_size` | int (bytes) | `1048576` | Most bytes of values per account, folder and account entries together. |

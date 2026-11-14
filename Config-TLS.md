@@ -175,7 +175,7 @@ secret_key = "EXAMPLESECRETKEY"
 | `endpoint` | String | `"s3.amazonaws.com"` | The S3 endpoint, with or without `https://`. |
 | `disable_tls` | Boolean | `false` | Use `http://` when `endpoint` has no scheme. For a local MinIO. |
 | `access_key` | String | None | Static credentials. Used only if `secret_key` is set too. |
-| `secret_key` | String | None | Static credentials. Without both keys, the AWS default credential chain is used (environment variables, shared config, instance role). |
+| `secret_key` | String | None | Static credentials. Set both keys: without them Sora sends unsigned requests, and it does not read environment variables, the shared AWS config or an instance role. |
 | `server_side_encryption` | String | `"AES256"` | Encryption asked of the store on every write: `"AES256"`, `"aws:kms"`, or `""` for none. |
 | `server_side_encryption_kms_key_id` | String | None | The KMS key, required with `"aws:kms"`. |
 | `debug` | Boolean | `false` | Has no visible effect. |
