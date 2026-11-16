@@ -4,7 +4,7 @@ This page is the operator's guide to watching Sora. It explains what to collect,
 
 1. **Metrics from every node.** Add a `metrics` server to each node, proxies included, and scrape them all. Each node counts only its own work.
 2. **The log of every node.** Several problems show up first, or only, in the log. See [Log lines worth watching](#log-lines-worth-watching).
-3. **Standard error at startup.** Sora reads its configuration before logging starts, so configuration warnings go to standard error even when `[logging]` writes to a file. Under systemd they are in the journal.
+3. **Standard error.** A config file that cannot be read or parsed stops Sora before logging starts, so that error goes to standard error even when `[logging]` writes to a file. So does the stack trace of a crash. Under systemd they are in the journal. Warnings about the config file and the other startup errors are in the log.
 
 ## Reading Sora's metrics
 

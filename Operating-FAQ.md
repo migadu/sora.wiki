@@ -48,7 +48,7 @@ By default Sora logs to standard error, which systemd puts in the journal: `jour
 
 ### Sora does not start and I cannot find an error. Where is it?
 
-Look in two places. Problems with the config file itself, and crashes, always go to standard error (the journal under systemd). Errors that happen after logging is set up go to the `[logging]` output, so with logging to a file they are only in that file. The line usually starts with `[ERROR]`. See [OPERATIONS.md, Startup](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#messages-that-stop-startup).
+Look in two places. A config file that cannot be read or parsed, and crashes, always go to standard error (the journal under systemd); the config error is a line starting with `[ERROR]`. Every other error that stops startup, a problem the checks find in the config file among them, is an ERROR record of the `[logging]` output, so with logging to a file it is only in that file. See [OPERATIONS.md, Startup](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#messages-that-stop-startup).
 
 ### How do I rotate the log file?
 

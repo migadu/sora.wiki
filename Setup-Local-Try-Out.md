@@ -239,7 +239,7 @@ You have seen the message come back over IMAP. Two more checks show the storage 
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Sora exits with `invalid configuration - database configuration: database is required for configured servers but not configured in [database.write] or [database.read]` | `[database.write]` is missing. | Add it, as in the config above. |
+| Sora exits after logging `Invalid configuration` with `field=[database]` and `needs the database, but it is not configured in [database.write] or [database.read]` | `[database.write]` is missing. | Add it, as in the config above. |
 | Sora logs `Failed to create write pool for host` and exits | PostgreSQL is not reachable, or the user, password or database is wrong. | `docker ps` should list `sora-pg`. If another PostgreSQL already uses port 5432, publish the container on `127.0.0.1:5433:5432` and set `port = 5433`. |
 | `sora-admin accounts create` fails with `relation "..." does not exist` | The database has no tables yet. | Start Sora once (step 6), or run `./sora-admin --config config.toml migrate up`. |
 | Sora exits with `address already in use` | Another program uses port 1143 or 2424. | Change `addr` in that `[[server]]` block. |

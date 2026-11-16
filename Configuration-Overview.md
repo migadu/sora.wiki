@@ -79,7 +79,7 @@ Start it and look for these messages:
 | `IMAP server listening` | `name=imap addr=10.0.0.5:143 tls=false` |
 | `lmtp server listening` | `name=lmtp addr=127.0.0.1:24 tls=false` |
 
-The first two are printed to standard error before logging is set up. The others follow `[logging]`.
+Sora logs the first two before logging is set up. It holds them and writes them to the `[logging]` output once that is open, so all four are in the same log.
 
 On its first start against an empty database, Sora creates the schema itself. See [Database](Database). For a complete walk-through with accounts and a mail client, see [Local Try-Out](Setup-Local-Try-Out) and [Single Server setup](Setup-Single-Server).
 
@@ -169,7 +169,7 @@ A key you leave out keeps its default. The defaults are listed in [docs/CONFIGUR
 
 | Mistake | What happens |
 |---|---|
-| Misspelt or unknown key | Ignored, with `WARNING: Configuration file '<path>' contains unknown keys that will be ignored:` and the key name. The key keeps its default. |
+| Misspelt or unknown key | Ignored, with the warning `Configuration file '<path>': unknown key '<key>' will be ignored (a typo or a deprecated setting?)`. The key keeps its default. |
 | Same key twice in one table | Warning; Sora uses the first one. |
 | Syntax error, wrong type, `yes` instead of `true` | Sora stops, with a hint. |
 | Unknown server `type` | Sora stops: `invalid server type '<type>', must be one of: ...` |
@@ -182,7 +182,7 @@ A key you leave out keeps its default. The defaults are listed in [docs/CONFIGUR
 | `[[pool]]` blocks that do not fit together | Sora stops with a `[[pool]]` error. See [Proxies and Pools configuration](Config-Proxies-and-Pools). |
 | A key on a server type that does not use it | Warning: `Server <name> (type: <type>) has '<key>' configured, but ...` |
 
-At startup the file is read before logging is set up, so these warnings and errors go to standard error, not to a log file. Read them after every change: under systemd, `journalctl -u sora` shows them.
+At startup the file is read before logging is set up. Sora holds these warnings and writes them to the `[logging]` output once it is open, at its level, followed by the errors that stop startup, which are ERROR records there (`msg="Invalid configuration"`). Only a file that cannot be read or parsed, such as one with a syntax error, stops Sora before that: its error goes to standard error, whatever `output` says. Read them after every change: with `output = "stderr"` under systemd, `journalctl -u sora` shows them; with a log file, look in that file.
 
 To check a file without starting the server:
 

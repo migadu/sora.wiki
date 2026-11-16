@@ -51,8 +51,8 @@ curl -s -H "Authorization: Bearer $API_KEY" $SORA_ADMIN/admin/config
 ```
 
 You get a JSON object starting with `"server_type": "sora-http-api"`. A `403` with
-`Host not allowed` means your address is not in `allowed_hosts`; `Invalid API key` means the
-key is wrong.
+`Host not allowed` means your address is not in `allowed_hosts`; a `401` with
+`Invalid API key` means the key is wrong.
 
 The API reads a JSON body whatever its `Content-Type`, so the examples below leave that
 header out. Mail delivery is the exception: there the header picks the format.
@@ -407,7 +407,7 @@ What each right letter means, and the same-domain rule: [Shared Mailboxes](Share
 | The log says `HTTP Admin API server enabled but no API key configured - skipping` | `api_key` is empty. | Set a key of at least 16 characters. |
 | Sora exits at start-up with `API key must be at least 16 characters` | The key is too short (or is the example placeholder). | Use `openssl rand -hex 32`. |
 | `403 {"error":"Host not allowed"}` | Your address is not in `allowed_hosts`, or the entry is a host name. | Add the caller's IP or CIDR. |
-| `403 {"error":"Invalid API key"}` | Wrong key, or a reload changed it. | Check `api_key`; after SIGHUP the file's key is used. |
+| `401 {"error":"Invalid API key"}` | Wrong key, or a reload changed it. | Check `api_key`; after SIGHUP the file's key is used. |
 | `403 {"error":"API key is read-only"}` | A `POST`, `PUT` or `DELETE` was sent with `read_only_api_key`. | Use `api_key` for changes. |
 | `405 Method not allowed` on `GET /admin/accounts` | There is no "list all accounts" call. | Use `/admin/usage/accounts` or `/admin/domains/{domain}/accounts`. |
 | `409` or `400` when creating an account | The address already exists, or belongs to an account in its deletion grace period. | Check with `/exists`; restore or purge the old account. |

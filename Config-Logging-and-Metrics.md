@@ -29,7 +29,7 @@ The text format (`console`) is Go's standard `log/slog` text output: `time=...`,
 
 ### What does not go through `[logging]`
 
-- **Startup configuration messages.** Sora reads the configuration before it sets up logging. Warnings about unknown or duplicate keys, configuration errors, and the first lines (`Loaded configuration`, `Found configured servers`) go to standard error, whatever `output` says. Under systemd they are in the journal.
+- **A config file that cannot be read or parsed.** Sora reads the configuration before it sets up logging. It holds what it logs until then, such as `Loaded configuration` and the warnings about unknown or duplicate keys, and writes it to the `[logging]` output once that is open, at its level. The problems the startup checks find are ERROR records of that output too. Only a file that cannot be read or parsed stops Sora before logging is set up: that error, after what Sora held, goes to standard error, whatever `output` says. Under systemd it is in the journal.
 - **Protocol traces.** `debug = true` in a `[[server]]` block adds that server's debug output. For `imap`, `lmtp`, `imap_proxy`, `pop3_proxy` and `lmtp_proxy` this is a raw protocol trace written straight to the log output, whatever the level: the log file if `output` is a path, otherwise standard output. The IMAP, IMAP proxy and POP3 proxy traces mask passwords; the `lmtp` server's trace contains whole messages. Turn `debug` on only while you investigate a problem. See [Protocol Servers configuration](Config-Protocol-Servers).
 
 ### Rotating the log file
@@ -77,7 +77,7 @@ api_key = "a-long-random-token"
 | `addr` | string | required | Listen address. Use a private address, not `":9090"`. |
 | `path` | string | — | The URL path, such as `"/metrics"`. Only this exact path serves metrics. |
 | `allowed_hosts` | list | empty (anyone) | IP addresses or CIDR blocks allowed to scrape. Others get `403 forbidden`. |
-| `api_key` | string | none | When set, a scrape must send `Authorization: Bearer <key>`. Without it: `401 unauthorized`. With a wrong key: `403 forbidden`. |
+| `api_key` | string | none | When set, a scrape must send `Authorization: Bearer <key>`. Without it or with a wrong key: `401 unauthorized`, with `WWW-Authenticate: Bearer realm="metrics"` (plus `error="invalid_token"` for a wrong key). |
 | `enable_domain_metrics` | bool | `true` | Count logins, commands, bytes and messages per mail domain. |
 | `enable_user_metrics` | bool | `false` | Give heavy users their own series. |
 | `user_metrics_threshold` | integer | `1000` | Activity (commands plus connections) after which a user gets its own series. |
@@ -202,11 +202,11 @@ How password hashes are checked and upgraded is on [Authentication and Limits co
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Prometheus gets `401 unauthorized` | `api_key` is set and the scrape sends no token. | Add `authorization` to the scrape job. |
-| Prometheus gets `403 forbidden` | The scraper's address is not in `allowed_hosts`, or the token is wrong. | Check the address Sora sees: a NAT or proxy in between changes it. |
+| Prometheus gets `401 unauthorized` | `api_key` is set and the scrape sends no token, or a wrong one. | Add `authorization` with the key to the scrape job. |
+| Prometheus gets `403 forbidden` | The scraper's address is not in `allowed_hosts`. | Check the address Sora sees: a NAT or proxy in between changes it. |
 | No `sora_domain_*` series | `enable_domain_metrics = false` is set. | Remove it, or set it to `true`, and restart. |
 | `enable_user_metrics = true` but no `sora_top_user_*` series | Nobody reached `user_metrics_threshold` (1000 by default), or `max_tracked_users` users are already tracked. | Lower the threshold, or raise `max_tracked_users`. |
 | The log file stays empty after rotation | Sora still writes to the rotated file. | Send `SIGHUP` after rotating (`systemctl reload sora`). |
 | No log file appears, logs on stderr | The directory is missing or not writable; Sora printed `WARNING: failed to open log file`. | Create the directory and give the Sora user write access. Under systemd, check `ReadWritePaths`. |
-| A config warning is not in the log file | Startup configuration messages go to standard error. | Look in the journal or wherever the service's standard error goes. |
+| A config warning is not in the log file | `level = "error"` leaves warnings out. Or the file could not be read or parsed: Sora then stops before logging is set up and writes what it held to standard error with the error. | Use `level = "info"` or `"warn"`. For a file that does not parse, look in the journal or wherever the service's standard error goes. |
 | `sora-admin connections` fails with `admin_cli.addr not configured` | `[admin_cli]` is missing. | Add `addr` and `api_key`. |

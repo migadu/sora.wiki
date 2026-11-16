@@ -25,7 +25,7 @@ What it does, and what you may need to change:
 - **Makes the file system read-only** (`ProtectSystem=strict`), except `/var/spool/sora`, `/var/cache/sora`, `/var/lib/sora` and `/var/log/sora` (`ReadWritePaths=`). All four must exist, or the unit fails with status `226/NAMESPACE`. Every path Sora writes must be inside them; see [Files on local disk](#files-on-local-disk).
 - **Lets the `sora` user bind ports below 1024** (`AmbientCapabilities=CAP_NET_BIND_SERVICE`), such as 143, 993 and 995.
 - **Raises the open file limit** to 65536. Each client connection is a file descriptor.
-- **Restarts on failure** after 5 seconds. A database that comes up late is retried. A config error repeats until you fix it, so watch the journal after a change.
+- **Restarts on failure** after 5 seconds. A database that comes up late is retried. A config error repeats until you fix it, so watch Sora's log after a change: the journal, or the file `[logging] output` names.
 - **Stops with SIGTERM** and gives Sora 30 seconds before SIGKILL (`TimeoutStopSec=30`). Sora needs less; see [Stopping and restarting](#stopping-and-restarting).
 - **Reloads with SIGHUP** (`ExecReload`): `systemctl reload sora`.
 
@@ -48,7 +48,7 @@ The script runs Sora under `daemon(8)`, which detaches it and writes the pid fil
 
 On start, Sora reads and checks the config, opens its log, connects to PostgreSQL, applies any pending database migrations, sets up S3, the cache and its background workers, and only then opens its listeners. Each listener logs a line when it is ready, such as `IMAP server listening with TLS name=imaps addr=:993`.
 
-If Sora does not start, the reason is usually in a line starting with `[ERROR]`. Errors in the config file itself are written to standard error (the journal). Later errors go to the `[logging]` output, so with logging to a file, look in that file. Typical causes and fixes are listed in [OPERATIONS.md, Startup](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#messages-that-stop-startup).
+If Sora does not start, the reason is in an ERROR record of the `[logging]` output, such as `level=ERROR msg="Invalid configuration"` for a problem in the config file, so with logging to a file, look in that file. Only a config file that cannot be read or parsed is reported on standard error (the journal), in a line starting with `[ERROR]`. Typical causes and fixes are listed in [OPERATIONS.md, Startup](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#messages-that-stop-startup).
 
 To check a changed config before you restart:
 
@@ -114,7 +114,7 @@ All three need a restart to change.
 
 `console` lines look like `time=... level=INFO msg="..." key=value`. `json` gives one JSON object per line, for log collectors.
 
-Even when Sora logs to a file, a few things only ever go to standard error, and so to the journal: warnings about the config file at startup (unknown or duplicate keys), errors before logging is set up, and the stack trace of a crash. When Sora does not start, look at both.
+Even when Sora logs to a file, a few things only ever go to standard error, and so to the journal: a config file that cannot be read or parsed, with what Sora logged until then, and the stack trace of a crash. When Sora does not start, look at both.
 
 ### Rotating a log file
 
