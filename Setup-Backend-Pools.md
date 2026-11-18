@@ -51,6 +51,8 @@ Your API answers:
 | Account blocked | `403` | any |
 | Your service is broken | `5xx` | any |
 
+Any other answer that is not a usable `200` (another `4xx`, broken JSON, a missing field) makes the login or delivery a temporary failure, as if your API were down.
+
 A tiny answer for a user in `pool-b`:
 
 ```json
@@ -317,9 +319,9 @@ Two things to avoid:
 | Sora refuses to start: `remote_port is required, since pool backend ... has no port` | A proxy block has no `remote_port`. | Add `remote_port` to every proxy block. |
 | Sora refuses to start: `without remote_lookup every user comes with no pool name, which needs a pool with default = true` | A proxy block has no enabled `[server.remote_lookup]`. | Add the table under that block, or mark a pool `default = true`. |
 | Sora refuses to start: `backend ... already belongs to pool ...` | One host is in two pools, or once with and once without a port. | Each backend in one pool only. |
-| Sora refuses to start: `remotelookup.url must use https://` | The lookup URL is `http://` to a non-loopback host. | Serve the API over HTTPS. |
+| Sora refuses to start: `remote_lookup.url must use https:// for non-loopback hosts` | The lookup URL is `http://` to a non-loopback host. | Serve the API over HTTPS. |
 | Login fails with `NO [UNAVAILABLE] Backend server temporarily unavailable`; log `No backend pool for route` | The API named a pool this proxy lacks, or named none with no default pool. | Fix the API answer, or add the pool to every proxy. |
 | Every login fails with `NO [UNAVAILABLE]`; log `remotelookup transient error - service unavailable` | The API is down, slow (over `timeout`, default 5 seconds) or answering 5xx. The circuit breaker may be open (log `Circuit breaker state changed`). | Fix the API. |
-| Every login fails; log `remotelookup returned invalid response` | The API answers `200` without `address` or `password_hash`, or with broken JSON. | Fix the answer. |
+| Every login fails with `NO [UNAVAILABLE]`; log `remotelookup: Failed to parse JSON` or `remotelookup: Validation failed` | The API answers `200` without `address` or `password_hash`, or with broken JSON. | Fix the answer. |
 | Logins to `pool-b` fail with `Backend server authentication failed` | `pool-b`'s backends have other `master_sasl_*` values than the proxy. | One master SASL credential for all pools. |
 | A user lands on the wrong installation | A proxy without pools got a `pool` answer and used `remote_addrs`. | Roll pools out to every proxy before the API names them. |

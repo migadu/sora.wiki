@@ -246,7 +246,7 @@ virtual_transport = lmtp:inet:10.0.0.10:24
 openssl s_client -quiet -crlf -connect mail.example.com:993
 ```
 
-Type `a LOGIN anna@example.com PASSWORD`. You should get `a OK` from the backend. On `proxy1`, the log has a line `authentication complete` with the user's `address`, the `backend` (10.0.0.21:143 or 10.0.0.22:143) and `routing` (`consistent_hash`). The backend's log lines for that session show the client's own address, not 10.0.0.10.
+Type `a LOGIN anna@example.com PASSWORD`. You should get `a OK` from the backend. On `proxy1`, the log has a line `authentication complete` with the user's `address`, the `backend` (10.0.0.21:143 or 10.0.0.22:143) and `routing` (`consistent_hash`). The backend's log lines for that session show the client's own address, not 10.0.0.10, and its `connected` line carries `proxy_session=` with the ID the proxy logs as `session=` for the same login.
 
 **Every protocol picks the same backend.** Log in by POP3 on port 995 with the same account. The proxy's log names the same backend as for IMAP.
 

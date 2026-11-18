@@ -1,4 +1,4 @@
-The Admin API lets you run Sora over HTTP: create accounts, change passwords, delete and restore accounts and mail, push a message into a mailbox, disconnect users, and check health and queues. This page walks through the common jobs with `curl`. It is for operators and for anyone writing provisioning scripts. Every endpoint, field and status code is in the reference, [ADMIN_API.md](https://github.com/migadu/sora/blob/main/docs/ADMIN_API.md). The configuration keys are on [HTTP APIs configuration](Config-HTTP-APIs).
+The Admin API lets you run Sora over HTTP: create accounts, change passwords, delete and restore accounts and mail, push a message into a mailbox, disconnect users, and check health and queues. This page walks through the common jobs with `curl`. It is for operators and for anyone writing provisioning scripts. Every endpoint, field and status code is in the reference, [ADMIN_API.md](https://github.com/migadu/sora/blob/main/docs/ADMIN_API.md); a machine-readable OpenAPI description is in the repository at `server/adminapi/admin_api_openapi.yaml`. The configuration keys are on [HTTP APIs configuration](Config-HTTP-APIs).
 
 ## Before you start
 
@@ -274,7 +274,9 @@ curl -s -X POST $SORA_ADMIN/admin/mail/deliver \
 
 The answer lists each recipient with `accepted: true` or an `error`. With one recipient, a
 failure is `400` (bad or unknown address) or `503` (a server-side problem: retry later). With
-several recipients, any failure gives `207` and you check each entry.
+several recipients, any failure gives `207` and you check each entry. A node without an IMAP,
+POP3 or LMTP server answers every delivery `503 Mail delivery not available on this node: no
+upload worker`; send it to a mail node instead.
 
 To put a message straight into a folder, without Sieve, add `"mailbox": "Archive"` to the
 JSON. For migrations, `"uid"` and `"uid_validity"` keep the IMAP numbers.
@@ -376,6 +378,34 @@ curl -s -X POST -H "Authorization: Bearer $API_KEY" $SORA_ADMIN/admin/cache/purg
 
 Purging only empties this node's disk cache; bodies come back from S3 on demand.
 
+### Inspect and change affinity
+
+With a cluster and `[cluster.affinity] enabled = true`, proxies remember which backend each
+user last used, per protocol. To see, move or forget a user's backend:
+
+```bash
+curl -s -H "Authorization: Bearer $API_KEY" "$SORA_ADMIN/admin/affinity?user=alice@example.com&protocol=imap"
+curl -s -X POST $SORA_ADMIN/admin/affinity \
+  -H "Authorization: Bearer $API_KEY" \
+  -d '{"user": "alice@example.com", "protocol": "imap", "backend": "10.0.0.12:143"}'
+curl -s -X DELETE -H "Authorization: Bearer $API_KEY" \
+  "$SORA_ADMIN/admin/affinity?user=alice@example.com&protocol=imap"
+```
+
+A user without an affinity gets `404`. You can set only `imap`, `pop3` or `managesieve`
+affinities, and only to a backend that a proxy on this node is configured with. Changes are
+gossiped to the other nodes.
+
+To list every affinity the node holds, optionally for one protocol or one backend (for
+example before taking that backend down):
+
+```bash
+curl -s -H "Authorization: Bearer $API_KEY" "$SORA_ADMIN/admin/affinity/list?backend=10.0.0.11:143"
+```
+
+Nodes do not swap their whole tables, so a node that was down or joined later may list fewer
+entries than its peers. `GET /admin/affinity/stats` gives the counts per protocol.
+
 ## Shared mailboxes
 
 Give `bob@example.com` read and write access to a shared mailbox owned by
@@ -413,5 +443,6 @@ What each right letter means, and the same-domain rule: [Shared Mailboxes](Share
 | `409` or `400` when creating an account | The address already exists, or belongs to an account in its deletion grace period. | Check with `/exists`; restore or purge the old account. |
 | `400 user_email is required for kick operation` | The body used `email`. | Send `user_email`. |
 | `503 Cache not available` | The node has no IMAP, POP3 or LMTP server. | Call a mail node. |
+| `503 Mail delivery not available on this node: no upload worker` | The node has no IMAP, POP3 or LMTP server. | Send deliveries to a mail node. |
 | `503 Affinity manager not enabled on this server` | `[cluster]` or `[cluster.affinity]` is not enabled, so there is no affinity table. | Affinity needs a cluster with its affinity store: see [Clustering](Clustering). |
 | A purged account still shows `purge_requested_at` after minutes | No node with S3 is running the purge worker, or purges keep failing. | Check the logs of the mail nodes and the `sora_account_purge_oldest_pending_seconds` metric. |

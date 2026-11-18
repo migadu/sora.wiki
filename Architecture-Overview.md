@@ -90,12 +90,13 @@ What a node needs follows from its listeners:
 | Bodies that are not in S3 yet | The local disk of the node that accepted them (`[uploader] path`) |
 | Recently used bodies | Each node's local cache (`[local_cache] path`) |
 | Outgoing redirects and vacation replies | A disk queue (`[relay.queue] path`) |
-| Login rate limits | Memory |
-| Per-user connection counts on proxies, routing affinity | Memory, shared between nodes by the gossip cluster |
+| Which logins changed recently (so every node drops its cached logins) | PostgreSQL |
+| Login rate limits | Memory; proxies share them between nodes by the gossip cluster |
+| Per-user and per-IP connection counts on proxies, routing affinity | Memory, shared between nodes by the gossip cluster |
 
 Two places hold data you cannot get back if you lose them: PostgreSQL and the bucket. The staging directory holds the only copy of mail that has not reached S3 yet, usually for a few seconds. The cache can always be rebuilt. See [Mail Storage](Mail-Storage#what-to-back-up).
 
-The defaults for the staging directory and the cache are under `/tmp`. Change them for production: many systems empty `/tmp` at boot.
+The defaults for the staging directory and the cache, `/var/spool/sora/uploads` and `/var/cache/sora/cache`, survive a reboot as long as those directories exist and Sora's user can write to them. Never put the staging directory on `tmpfs` or under a `/tmp` that is cleared at boot.
 
 ## One message's life
 
@@ -148,7 +149,7 @@ If a body cannot be read right now (S3 is unreachable, or the body is still wait
 
 ### Changing
 
-Flags and keywords live in PostgreSQL only. A COPY or MOVE inside one account adds message rows that point at the same body: nothing new goes to S3.
+Flags and keywords live in PostgreSQL only. A COPY or MOVE inside one account adds message rows that point at the same body: nothing new goes to S3. A COPY or MOVE into another account's shared folder copies the body under the owner's address, at most 1000 different bodies per command.
 
 ### Deleting
 
@@ -156,6 +157,8 @@ Deletion has two steps, so a mistake can be undone:
 
 1. **Expunge.** When a client expunges a message, Sora marks it deleted. Clients stop seeing it, but you can still restore it with `sora-admin messages restore`.
 2. **Removal.** A **cleanup worker** runs every hour. When a body has been expunged for longer than the **grace period** (14 days by default) and nothing else in the account uses it, the worker deletes it from S3 and removes the rows.
+
+Removal is **off by default**: nothing is deleted from S3 until you set `[s3] body_deletion_protocol = "global-hash-v1"`. Sora records every S3 delete in the database before it sends it, and keeps a body whose delete had an unknown outcome quarantined until you check it. See [Mail Storage](Mail-Storage#turning-on-deletion).
 
 You can also have old mail expunged automatically with `max_age_restriction`. Accounts are deleted with a grace period too, or purged at once. See [Mail Storage](Mail-Storage#deleting-mail).
 
@@ -171,7 +174,7 @@ Each backend runs these jobs besides its listeners:
 | Search indexing | Builds the full-text search index (see [Search](Search)) | Every 30 seconds |
 | Cache purge | Keeps the cache to its size and drops long-unused files of deleted mail | Every 12 hours by default |
 
-Every node also runs health checks and, with a database, a metrics collector. See [Monitoring](Monitoring).
+Every node also runs health checks and, with a database, a metrics collector and the **credential change** reader: every 5 seconds it reads which passwords, addresses and accounts changed, and drops cached logins (and, for deleted accounts, open sessions) on that node. See [Monitoring](Monitoring) and [Authentication](Authentication).
 
 ## Node names
 

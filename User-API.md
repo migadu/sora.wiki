@@ -1,4 +1,4 @@
-The User API gives your users HTTP and JSON access to their own mail: sign in, list folders and messages, read, flag and search mail, and manage Sieve filters. It suits webmail front ends, mobile apps and scripts. This page shows the common jobs with `curl`, for operators who deploy it and developers who build clients. Every endpoint, field and status code is in the reference, [USER_API.md](https://github.com/migadu/sora/blob/main/docs/USER_API.md). The configuration keys are on [HTTP APIs configuration](Config-HTTP-APIs).
+The User API gives your users HTTP and JSON access to their own mail: sign in, list folders and messages, read, flag and search mail, and manage Sieve filters. It suits webmail front ends, mobile apps and scripts. This page shows the common jobs with `curl`, for operators who deploy it and developers who build clients. Every endpoint, field and status code is in the reference, [USER_API.md](https://github.com/migadu/sora/blob/main/docs/USER_API.md); a machine-readable OpenAPI description is in the repository at `server/userapi/user_api_openapi.yaml`. The configuration keys are on [HTTP APIs configuration](Config-HTTP-APIs).
 
 ## What it can and cannot do
 
@@ -66,6 +66,10 @@ TOKEN=$(curl -s -X POST $SORA_USER/user/auth/login \
 curl -s -H "Authorization: Bearer $TOKEN" $SORA_USER/user/mailboxes
 ```
 
+`email` in the answer is the address in canonical form: lower-cased, and with an
+internationalized domain in its ASCII (`xn--`) form. The first login also creates the user's
+default mailboxes.
+
 A wrong address, a wrong password, a deleted account and a rate-limited client all get the
 same answer: `401 {"error":"Invalid credentials"}`. That is on purpose.
 
@@ -86,7 +90,8 @@ What you should know about revoking access:
 - Ordinary calls only check the token's signature and expiry. They do not look at the
   account. A token keeps working after a password change or account deletion, until it
   expires.
-- A refresh does check the account. After a password change or deletion it answers `401`.
+- A refresh does check the account. After a password change, a deletion, or a move of the
+  address to another account it answers `401`.
 - So a leaked token is usable for at most one `token_duration`. Shorter durations shrink that
   window.
 - To cut off every token at once, change `jwt_secret` and reload Sora (SIGHUP).
@@ -102,11 +107,13 @@ curl -s -H "Authorization: Bearer $TOKEN" "$SORA_USER/user/mailboxes?subscribed=
 
 ```json
 {"mailboxes": [{"name": "INBOX", "path": "INBOX", "subscribed": true,
-                "total": 142, "unseen": 5, "uid_next": 3871}],
+                "total": 142, "unseen": 5, "uid_next": 3871, "uid_validity": 1700000000}],
  "count": 1}
 ```
 
-`uid_next` is the UID the next message added to the mailbox gets. The list includes shared mailboxes the user may see.
+`uid_next` and `uid_validity` are the mailbox's IMAP `UIDNEXT` and `UIDVALIDITY`. The list
+includes shared mailboxes the user may see; for one the user may see but not read, the four
+numbers are `0`.
 
 Create, subscribe, unsubscribe and delete:
 
@@ -125,6 +132,9 @@ Notes:
 - Percent-encode spaces and other special characters (`My%20Folder`, `%2B` for `+`, `%25` for
   `%`). The server decodes a mailbox name once.
 - You cannot delete `INBOX` (`403`) or a mailbox with child mailboxes (`409`).
+- With shared mailboxes enabled, you cannot create a mailbox in the shared namespace (such as
+  `Shared/Team`) through this API (`403`). Create those over IMAP or with the
+  [Admin Tool](Admin-Tool).
 - A deleted mailbox's messages are removed in the background; an operator can still restore
   them for a while (see [Admin API](Admin-API#restore-mail-a-user-deleted)).
 
@@ -212,8 +222,20 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 ```
 
 A message matches when the text appears in its subject or in any sender's, `To` recipient's or
-`Cc` recipient's address or name; or when every word of the query appears in its body text. `q` is plain text: there are no `from:` style prefixes
-and no other parameters.
+`Cc` recipient's address or name; or when every word of the query appears in its body text.
+`q` is plain text, with no `from:` style prefixes. To narrow the results, add any of these
+parameters; every one you add must match:
+
+- `from`: text in a sender's address or name;
+- `subject`: text in the subject;
+- `unseen=true`: unread messages only.
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$SORA_USER/user/mailboxes/INBOX/search?q=invoice&from=billing&unseen=true"
+```
+
+`q`, `from` and `subject` may be at most 1000 bytes each.
 
 At most 100 matches come back, newest first. When more matched, `truncated` is `true`; ask
 the user for a more specific query. Body matches depend on the search index, which a
@@ -238,7 +260,7 @@ curl -s -X DELETE -H "Authorization: Bearer $TOKEN" $SORA_USER/user/filters/main
 ```
 
 - Script names: letters, digits, `-`, `_`, `.`; up to 128 characters. At most 100 scripts per
-  account, 64 KiB each.
+  account (`409` for one more), 64 KiB each (`413` beyond that).
 - A script that does not compile with the server's enabled extensions is refused with
   `400 Script validation failed: ...`.
 - One script is active at a time. Activating one deactivates the others. To have none active,
@@ -286,9 +308,13 @@ remote_use_proxy_protocol = true
 ```
 
 On each backend, set `proxy_protocol = true`, and list the proxies in `[servers]
-trusted_networks`. Without this, the backends see every request coming from the proxy: the
-login rate limiter then treats all users as one client and may block the proxy itself. The
-backends do not read `X-Forwarded-For`.
+trusted_networks`. Without this, the backends see every request coming from the proxy, so
+their `allowed_hosts` must list the proxies. The backends do not read `X-Forwarded-For`.
+
+Put login rate limiting (`[server.auth_rate_limit]`) on the proxy, and leave it off on the
+backends behind it. The proxy limits every login, including those for addresses the remote
+lookup refuses, which never reach a backend. The proxy ignores `allowed_hosts`: restrict
+access to it with a firewall or the load balancer in front of it.
 
 Every backend and the proxy need the same `jwt_secret`, and the backends the same
 `token_issuer`.
@@ -303,7 +329,8 @@ can on a backend.
 |---|---|---|
 | The log says `HTTP User API server enabled but no JWT secret configured - skipping` | `jwt_secret` is empty. | Set a secret of at least 32 bytes. |
 | Every call answers `401 Invalid or expired token` after a reload | `jwt_secret` changed. | Expected: users log in again. |
-| A user is blocked from logging in after others failed | Behind a proxy without PROXY protocol, all users share the proxy's address in the rate limiter. | Enable PROXY protocol on both sides, as above. |
+| A user is blocked from logging in after others failed | The backends' rate limiter runs behind a proxy, where all users share the proxy's address. | Rate limit on the proxy and turn it off on the backends; enable PROXY protocol on both sides, as above. |
+| `503 Service unavailable` from the proxy | The proxy found no route for the user: the lookup failed or named no usable pool, or the proxy has just started. | Check the remote lookup and the pools; see [Proxy and Routing](Proxy-and-Routing). |
 | The browser blocks the response | The page's origin is not in `allowed_origins`. | Add the exact origin. |
 | `404 Mailbox not found` when subscribing to a mailbox | The mailbox does not exist. | Create it first. |
 | A deleted message is still listed | `DELETE` only sets `\Deleted`. | Expunge from an IMAP client, or hide `\Deleted` messages. |

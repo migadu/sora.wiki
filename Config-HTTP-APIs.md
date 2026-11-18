@@ -21,16 +21,20 @@ On SIGHUP, these keys are applied without a restart:
 |---|---|
 | `http_admin_api` | `api_key`, `read_only_api_key`, `allowed_hosts` |
 | `http_user_api` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
-| `user_api_proxy` | `jwt_secret` |
+| `user_api_proxy` | `jwt_secret`, `allowed_origins` |
 
 An empty `api_key` or `jwt_secret` in the reloaded file keeps the old value. A value that
 fails the length check is refused, the old one stays in use, and the reload is logged as
-failed. For every other changed key, Sora logs that a restart is needed.
+failed. On the Admin API the two keys change together: if either new key is refused, both old
+keys stay in use. An empty `allowed_hosts` or `allowed_origins` in the reloaded file means what
+it means at start-up (everyone allowed; no origin allowed). For every other changed key, Sora
+logs that a restart is needed.
 
 ## http_admin_api
 
-The Admin API manages accounts, credentials, deleted mail, sessions, ACLs and mail injection,
-and reports health and queue state. One key unlocks all of it.
+The Admin API manages accounts, credentials, deleted mail, sessions, ACLs, affinity and mail
+injection, and reports health and queue state. `api_key` unlocks all of it; the optional
+`read_only_api_key` unlocks only the `GET` endpoints.
 
 ```toml
 [[server]]
@@ -119,17 +123,9 @@ tls = true
 `enabled = true` turns on blocking and progressive delays for failed logins. It is off by default. The keys are on
 [Authentication and Limits configuration](Config-Authentication-and-Limits).
 
-**Advanced: `[server.lookup_cache]`.** Remembers successful logins for a short time, so a
-client that logs in again with the same password skips the password check. Off by default.
-
-| Key | Type | Default | What it does |
-|---|---|---|---|
-| `enabled` | bool | `false` | Turn it on. |
-| `positive_ttl` | duration | `"5m"` | How long a success stays cached. |
-| `negative_ttl` | duration | `"1m"` | How long a failure stays cached (a cached failure never refuses a login). |
-| `max_size` | int | `10000` | Most entries. |
-| `cleanup_interval` | duration | `"5m"` | How often expired entries are removed. |
-| `positive_revalidation_window` | duration | `"30s"` | A cached success is used only while younger than this. |
+**No login cache.** The User API reads every login's password from the primary database, so
+a password change takes effect at the next login. A `[server.lookup_cache]` table here has no
+effect; Sora warns about it at start-up.
 
 Advice:
 
@@ -137,6 +133,8 @@ Advice:
   one by one, only by changing `jwt_secret`. Clients refresh before expiry.
 - List exact origins in `allowed_origins`. Avoid `"*"` in production.
 - It needs S3 to serve message bodies.
+- Behind a User API proxy, rate limit logins on the proxy and leave `[server.auth_rate_limit]`
+  off here.
 - Behind a User API proxy, set `proxy_protocol = true` here and `remote_use_proxy_protocol =
   true` on the proxy, and list the proxies in `[servers] trusted_networks`. The User API does
   not read `X-Forwarded-For`.
@@ -169,6 +167,7 @@ max_connections_per_ip = 100
 | `name` | string | required | Name in logs; the Admin API lists it as `UserAPI-{name}`. |
 | `addr` | string | required | Listen address. |
 | `jwt_secret` | string | none | Must equal the backends' secret. At least 32 bytes. Empty: the proxy is skipped. |
+| `allowed_origins` | list | `[]` | CORS origins for the errors the proxy answers itself. Set it to the backends' list. |
 | `remote_addrs` | list | none | Backend `host:port` list. Required unless `[[pool]]` blocks are configured. |
 | `remote_port` | int | none | Port for backends written without one. |
 | `remote_tls` | bool | `false` | Use HTTPS to the backends. |
@@ -188,14 +187,31 @@ max_connections_per_ip = 100
 | `tls_verify` | bool | `false` | Require client certificates. |
 | `tls_default_domain` | string | none | Certificate name for clients without SNI, with the `[tls]` manager. |
 | `[server.remote_lookup]` | table | off | Ask an HTTP service which backend or pool serves a user. Here it only routes; the backend checks passwords. |
-| `[server.lookup_cache]` | table | off | Caches lookup answers; same keys and defaults as for `http_user_api` above. |
+| `[server.auth_rate_limit]` | table | off | Login rate limiting for every login through the proxy. Keys on [Authentication and Limits configuration](Config-Authentication-and-Limits). |
+| `[server.lookup_cache]` | table | off | Caches lookup answers. Without the table there is no cache; with it the cache is on unless `enabled = false`. Not used when the lookup URL contains `$ip`. |
+
+The `[server.lookup_cache]` keys on the proxy:
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `enabled` | bool | `true` | Turn the cache off with `false`. |
+| `positive_ttl` | duration | `"5m"` | How long a route (a backend or a pool) stays cached. |
+| `negative_ttl` | duration | `"1m"` | How long "the lookup does not know this user" stays cached. |
+| `max_size` | int | `50000` | Most entries. |
+| `cleanup_interval` | duration | `"5m"` | How often expired entries are removed. |
+
+`positive_revalidation_window` does not apply here (the proxy checks no passwords); Sora warns
+about it.
 
 Advice:
 
 - Use the same `jwt_secret` on the proxy and every backend, and the same `token_issuer` on the
   backends.
-- Turn on `remote_use_proxy_protocol` here and `proxy_protocol` on the backends, or the
-  backends' login rate limiters see one client: the proxy.
+- Turn on `remote_use_proxy_protocol` here and `proxy_protocol` on the backends, so the
+  backends see the client's address instead of the proxy's.
+- Rate limit logins here (`[server.auth_rate_limit]`), not on the backends.
+- The proxy does not filter clients by address (`allowed_hosts` has no effect); use a
+  firewall or the load balancer in front of it.
 - With named pools, a user the routing cannot place gets `503`, never a backend of another
   pool. That is deliberate: backends trust the account id in the token.
 - Affinity (sending a user back to the backend they used last) is used with
@@ -210,9 +226,11 @@ These keys are accepted in these blocks but do nothing:
 
 | Server type | Keys |
 |---|---|
-| `http_admin_api` | `[server.auth_rate_limit]`, `allowed_origins` |
-| `http_user_api` | `max_message_size`, `[server.limits]` |
-| `user_api_proxy` | `allowed_hosts`, `token_duration`, `token_issuer`, `max_connections_per_user`, `[server.auth_rate_limit]` (the backends limit logins) |
+| `http_admin_api` | `[server.auth_rate_limit]`, `[server.lookup_cache]`, `allowed_origins`, `max_connections_per_ip`, `max_connections_per_user` |
+| `http_user_api` | `max_message_size`, `[server.limits]`, `[server.lookup_cache]`, `max_connections_per_ip`, `max_connections_per_user` |
+| `user_api_proxy` | `allowed_hosts`, `token_duration`, `token_issuer`, `max_connections_per_user`, `remote_tls_use_starttls`, the `[server.remote_lookup]` `remote_*` backend keys (a backend the lookup names is dialed with the block's own `remote_tls`, `remote_tls_verify` and `remote_use_proxy_protocol`), `[server.lookup_cache] positive_revalidation_window` |
+
+Sora logs a warning at start-up for each of these that is set.
 
 There is no `proxy_protocol_trusted_proxies` key; Sora warns that it is unknown and ignores
 it. PROXY protocol on these servers trusts the addresses in `[servers] trusted_networks`.

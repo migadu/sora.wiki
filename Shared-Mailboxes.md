@@ -33,7 +33,7 @@ SELECT count(*), count(DISTINCT account_id) FROM mailboxes
    AND (LOWER(name) = 'shared' OR LOWER(name) LIKE 'shared/%');
 ```
 
-If there are many, choose another prefix, such as `Team/` or `#shared/`. Only the root and the names under the prefix are in the namespace: with `Shared/`, a folder called `SharedNotes` stays personal.
+If there are many, choose another prefix, such as `Team/` or `#shared/`. Only the root and the names under the prefix are in the namespace: with `Shared/`, a folder called `SharedNotes` stays personal. The prefix must be a folder name followed by `/`, and must not be `INBOX/`; Sora refuses to start otherwise.
 
 Turning sharing off later does not delete anything. Existing shared folders and their rights keep working for the users who have them; new folders under the prefix become ordinary personal folders.
 
@@ -52,7 +52,14 @@ If you want users to create their own shared folders, set `allow_user_create = t
 
 Either way, users with the create right (`k`) on a shared folder may create folders below it. Those subfolders belong to the owner of the folder above, and they start with a copy of its rights. Later changes to the parent's rights do not flow down to existing subfolders.
 
-The namespace root itself (`Shared`) is only a container. It cannot be created on its own or opened.
+The namespace root itself (`Shared`) is only a container. It cannot be created on its own, opened, asked for `STATUS`, or hold messages; folder lists always mark it `\Noselect`.
+
+Other ways folders appear:
+
+- `sora-admin import maildir` imports a folder under the prefix as a shared folder the account owns.
+- The User API never creates shared folders; it answers `403`.
+- Restoring a deleted shared folder (`sora-admin messages restore` or the Admin API) brings it back as a shared folder with **owner-only rights**. Grant the other users access again afterwards.
+- A folder can never be renamed into or out of the shared namespace, and neither can any folder below it.
 
 ## The rights
 
@@ -142,15 +149,18 @@ Granting rights to `anyone` needs `allow_anyone_identifier = true`. It is off by
 
 - **Flags are shared.** Sora keeps one set of flags per message, not one per user. When Bob reads a message in `Shared/Sales`, it is read for everyone. Give `lr` without `s` to users who should look without changing that.
 - **A user without write rights sees the folder read-only.** When a user holds none of `i`, `e`, `s`, `t` and `w`, the folder opens read-only, and the client is told which flags it may change.
+- **A user with `l` but not `r`** sees the folder in the list, but cannot open it; clients that ask for folder status with the list see it marked `\Noselect`.
 - **Moving a message out** of a shared folder needs `t` and `e` on it, and `i` on the destination.
 - **Their own folder wins.** If a user has a personal folder with the same name as a shared one they can see, they see their own.
 - **Sieve can file into shared folders.** A user's filter can do `fileinto "Shared/Sales"` if the user has `i` there. Without it, the message goes to their INBOX. With `:create`, an existing shared folder is filed into the same way. See [Sieve and Vacation](Sieve-and-Vacation).
 - **Search works** in shared folders for users with `r`.
-- **Spam training** reacts only to a folder named exactly `Junk`, not to `Shared/Junk`. See [Relay and Spam Training](Relay-and-Spam-Training).
+- **Spam training** follows the `\Junk` and `\Trash` folder attributes, not names, so a folder called `Shared/Junk` does not train. See [Relay and Spam Training](Relay-and-Spam-Training).
 
 ## Storage and accounting
 
 Messages in a shared folder belong to the owner, whoever put them there. Their bodies are stored in S3 under the owner's account, and they count in the owner's message totals in `sora-admin` and the Admin API. Sora has no storage quota. See [Mail Storage](Mail-Storage).
+
+A `COPY` or `MOVE` between folders of different owners (into or out of a shared folder) may carry at most 1,000 distinct message bodies at once (copies of the same message count once). A larger one is refused with `NO [LIMIT] ...`, and nothing is copied; select fewer messages and repeat.
 
 ## Questions to settle before you offer sharing
 

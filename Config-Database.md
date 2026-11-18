@@ -80,7 +80,8 @@ Setting a count to `0` or a duration to `""` hands it to the driver's default (f
 ### Rules to know
 
 - **Nothing is inherited.** `[database.read]` does not copy `user`, `password` or `name` from `[database.write]`. Write them again.
-- **An endpoint you do not write is not configured.** Without a `[database.write]` (or `[database.read]`) section in the file, Sora has no such endpoint. That is how a proxy-only node runs without a database. A node that needs the database and has none stops with `database is required for configured servers but not configured in [database.write] or [database.read]`.
+- **An endpoint you do not write is not configured.** Without a `[database.write]` (or `[database.read]`) section in the file, Sora has no such endpoint. That is how a proxy-only node runs without a database. A node that needs the database and has none stops with `[database]: server "<name>" (<type>) needs the database, but it is not configured in [database.write] or [database.read]`.
+- **`[database.read]` alone is not enough.** Migrations and every write go to `[database.write]`, so a node that needs the database needs `[database.write]` hosts. With only `[database.read]`, Sora stops with `[database.write]: server "<name>" (<type>) needs the database, but [database.write] has no hosts`.
 - **Any characters work in `user` and `password`.** Sora escapes them in the connection URL.
 - **IPv6** addresses need brackets and a port: `hosts = ["[2001:db8::10]:5432"]`.
 
@@ -93,7 +94,9 @@ Setting a count to `0` or a duration to `""` hands it to the driver's default (f
 
 ## Connection pools
 
-For every host in `hosts`, Sora opens connections with that endpoint's settings: `max_connections` is the upper limit and `min_idle_connections` the idle connections kept ready. The pools grow only as load needs. They also open new connections with a 5-second connect timeout, and check their idle connections every 15 seconds.
+For every host in `hosts`, Sora opens a pool with that endpoint's settings: `max_connections` is the upper limit and `min_idle_connections` the idle connections kept ready. The pools grow only as load needs. They also open new connections with a 5-second connect timeout, and check their idle connections every 15 seconds.
+
+Without `[database.read]`, each write host gets a second pool of the same size for reads, so heavy writes cannot starve reads. Count it: one process can then open up to twice `max_connections` to that host.
 
 ## The `[database]` keys
 
@@ -164,7 +167,8 @@ These apply to every connection of the process, write and read. With `tls = fals
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `database is required for configured servers but not configured` | No `[database.write]`. | Configure it. |
+| `[database]: server "<name>" (<type>) needs the database, but it is not configured ...` | No `[database.write]`. | Configure it. |
+| `[database.write]: server ... needs the database, but [database.write] has no hosts` | Only `[database.read]` has hosts. | Configure `[database.write]` too. |
 | `Failed to initialize resilient database` | Sora could not reach any write host. | Read the line before it for the reason: name, port, password, `pg_hba.conf`, network. |
 | Reads go to `localhost` or use the wrong user | `[database.read]` without `user`, `password` or `name`. | Write all of them in `[database.read]`. |
 | A changed setting has no effect | `[database]` is read only at startup. | Restart the node. |

@@ -30,15 +30,15 @@ Run `systemctl reload sora`, which sends SIGHUP. Sora reopens its log file, read
 
 ### I reloaded, but my change did not take effect. Why?
 
-Most settings need a restart: listeners, TLS certificates, the database, S3, logging, the cache, the uploader, pools and the cluster. Sora logs `... requires restart to take effect` for each of them after the reload. A new `[[server]]` block is not started by a reload either. See [Configuration Overview](Configuration-Overview) for the full list.
+Most settings need a restart: listeners, TLS certificate files, the database, S3, logging, the cache, the uploader, pools, the cluster and the metrics server. After the reload Sora logs `Config reload: global settings changed but require restart to take effect` or `Config reload: server settings changed but require restart to take effect`, with the changed keys in `fields`. A new `[[server]]` block is not started by a reload either. See [Running in Production](Running-in-Production#reloading) and [OPERATIONS.md, SIGHUP](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#sighup) for the full list.
 
 ### How do I check a config file before I restart?
 
-Run `sora-admin --config /etc/sora/config.toml config validate`. It parses the file, warns about unknown and duplicate keys, and checks every `[[server]]` block, without connecting to anything. Sora runs a few more checks at startup (pools, PROXY protocol trust, database and S3), so watch the log after the restart too. See [Configuration Overview](Configuration-Overview).
+Run `sora-admin --config /etc/sora/config.toml config validate`. It runs the same checks on the file that Sora runs at startup, reports every problem it finds and prints the warnings that follow from the file, without connecting to anything. Warnings that depend on the host are only logged at startup, so watch the log after the restart too. See [Configuration Overview](Configuration-Overview).
 
 ### How do I change the log level?
 
-Set `[logging] level` to `debug`, `info`, `warn` or `error`, then restart. A reload only logs that the level changed. To trace one listener's protocol exchange instead, set `debug = true` in its `[[server]]` block and restart. See [Logging and Metrics configuration](Config-Logging-and-Metrics).
+Set `[logging] level` to `debug`, `info`, `warn` or `error`, then restart. A reload only lists `logging.level` among the settings that need a restart. To trace one listener's protocol exchange instead, set `debug = true` in its `[[server]]` block and restart. See [Logging and Metrics configuration](Config-Logging-and-Metrics).
 
 ## Logs
 
@@ -84,7 +84,7 @@ Use `sora-admin accounts create --email ... --password ...` and `sora-admin acco
 
 ### A user deleted messages by mistake. Can I get them back?
 
-Often, yes. Expunged messages stay in the database and in S3 for `[cleanup] grace_period` (14 days by default) before the cleaner removes them. `sora-admin messages list-deleted --email ...` shows them and `sora-admin messages restore` puts them back. See [Mail Storage](Mail-Storage).
+Often, yes. Expunged messages stay in the database and in S3 for at least `[cleanup] grace_period` (14 days by default) before the cleaner removes them. `sora-admin messages list-deleted --email ...` shows them and `sora-admin messages restore` puts them back. See [Mail Storage](Mail-Storage).
 
 ### What does LMTP answer for an unknown recipient?
 
@@ -115,6 +115,10 @@ An upload that ran out of attempts (`[uploader] max_attempts`) is parked and is 
 ### The spool disk is full. What happens?
 
 LMTP answers `452 4.3.1` and the MTA retries later; IMAP APPEND is refused. Free disk space, or fix whatever stops the uploads, and delivery resumes. `[uploader] max_staging_size` makes Sora refuse new mail before the disk is full. See [Storage configuration](Config-Storage).
+
+### S3 keeps growing, and expunged mail is never deleted. Why?
+
+Body deletion is paused by default (`[s3] body_deletion_protocol = "paused"`). Delivery and reading work, but no body is deleted and account purges wait. On a new installation, set `"global-hash-v1"` on every node and restart. After an upgrade from an older release, first follow the cutover steps. See [Running in Production](Running-in-Production#message-body-deletion).
 
 ### Can I delete the cache directory?
 

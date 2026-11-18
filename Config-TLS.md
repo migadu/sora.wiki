@@ -47,7 +47,7 @@ Other keys of these blocks are on [Protocol Servers configuration](Config-Protoc
 
 Either way, a listener is only encrypted when its block says `tls = true`. Enabling `[tls]` does not turn on TLS anywhere by itself.
 
-Pick one source per listener. If you set both, Sora uses one of them and logs a startup warning naming the one it does not use.
+Pick one source per listener. If `[tls]` is enabled, every listener with `tls = true` uses the global certificate and its own `tls_cert_file` and `tls_key_file` are ignored; startup and `sora-admin config validate` warn about each such listener.
 
 A listener with `tls = true` and no certificate from either source stops Sora at startup. It never falls back to plaintext.
 
@@ -79,6 +79,8 @@ The `metrics` listener is always plain HTTP; `tls = true` there only logs a warn
 
 A client that talks plaintext to an implicit-TLS port (IMAP, POP3, ManageSieve and LMTP servers, and the mail proxies), or starts TLS on a plaintext port (IMAP, POP3 and ManageSieve servers, and the mail proxies), gets a one-line error naming the problem and is disconnected.
 
+`tls_use_starttls` or `tls_verify` without `tls = true` is ignored, with a startup warning.
+
 ### Plaintext logins: `insecure_auth`
 
 On `imap`, `pop3`, `managesieve` and their proxies:
@@ -96,7 +98,7 @@ A client certificate must chain to the host's system root certificates; there is
 
 ### `tls_default_domain`
 
-Only matters with `provider = "letsencrypt"`. Clients that connect without SNI (old clients, or clients that connect by IP address) get the certificate for this name. It must be one of `[tls.letsencrypt] domains`, or those clients fail. Without it, `[tls.letsencrypt] default_domain` applies.
+Only matters with `provider = "letsencrypt"`. Clients that connect without SNI (old clients, or clients that connect by IP address) get the certificate for this name. It must be one of `[tls.letsencrypt] domains`, or those clients fail. Without it, or if it is not a valid name (Sora warns), `[tls.letsencrypt] default_domain` applies.
 
 ## `[tls]`
 
@@ -136,6 +138,7 @@ storage_provider = "s3"
 Notes:
 
 - A client asking for a name that is not in `domains` fails the handshake. List every name: `mail.example.com`, `imap.example.com`, and so on.
+- Sora lowercases the names, converts internationalized names to their `xn--` form and drops a trailing dot. An entry no certificate can be issued for, such as an IP address or a name with one label, is dropped with a warning.
 - Each name gets its own certificate, ordered the first time a client asks for it.
 - Sora always uses Let's Encrypt's production service. There is no staging setting.
 - An invalid `renew_before` or `sync_interval` stops startup.
@@ -160,9 +163,9 @@ secret_key = "EXAMPLESECRETKEY"
 | `bucket` | String | None | The bucket. It must exist before Sora starts. Required. |
 | `endpoint` | String | `"s3.amazonaws.com"` | The S3 endpoint, with or without `https://`. |
 | `disable_tls` | Boolean | `false` | Use `http://` when `endpoint` has no scheme. For a local MinIO. |
-| `region` | String | None | The region requests are signed for. |
-| `access_key` | String | None | Static credentials. Used only if `secret_key` is set too. |
-| `secret_key` | String | None | Static credentials. Used only if `access_key` is set too. Without both, Sora uses the AWS default credentials: environment variables, the shared AWS config or an instance role. |
+| `region` | String | `AWS_REGION` or the shared AWS config, else `"us-east-1"` | The region requests are signed for. |
+| `access_key` | String | None | Static credentials, together with `secret_key`. |
+| `secret_key` | String | None | Static credentials, together with `access_key`. Set both or neither: without them Sora uses the AWS default credentials (environment variables, the shared AWS config or an instance role); only one of them stops startup. |
 | `server_side_encryption` | String | `"AES256"` | Encryption asked of the store on every write: `"AES256"`, `"aws:kms"`, or `""` for none. |
 | `server_side_encryption_kms_key_id` | String | None | The KMS key, required with `"aws:kms"`. |
 | `debug` | Boolean | `false` | Logs the S3 client's requests and responses. |
@@ -170,9 +173,10 @@ secret_key = "EXAMPLESECRETKEY"
 Notes:
 
 - At startup Sora checks the bucket. If it is missing or unreachable, Sora stops with `failed to verify S3 bucket access`.
-- Every object holds a private key, so Sora asks for encryption at rest by default. If your store rejects the encryption header (for example MinIO without a KMS), set `server_side_encryption = ""`; otherwise every certificate write fails.
+- The certificate objects and the account key hold private keys, so Sora asks for encryption at rest by default. If your store rejects the encryption header (for example MinIO without a KMS), set `server_side_encryption = ""`; otherwise every certificate write fails.
 - The client uses path-style URLs and signs its requests for `region`.
-- The credentials need to check the bucket and to get, put and delete objects under `autocert/`.
+- The credentials need to check the bucket and to get, put and delete objects under `autocert/`. `sora-admin tls clean` on a versioned bucket also needs to list and delete object versions.
+- The store must support conditional writes (`If-Match` and `If-None-Match` on PUT) and return ETags. Sora uses them so that two nodes, or a node and `sora-admin`, never overwrite each other's change, and so that a deleted certificate stays deleted. On a store that refuses them, certificate writes fail; a store that silently ignores them gives no such protection. See [TLS.md section 7](https://github.com/migadu/sora/blob/main/docs/TLS.md#certificate-state-in-s3).
 
 ## Changing certificates and settings
 

@@ -32,14 +32,16 @@ After login, Sora advertises these extensions. Grouped by what they do for the u
 
 Before login the list is short: `IMAP4rev2 IMAP4rev1 SASL-IR LITERAL-` and `AUTH=PLAIN`, plus `STARTTLS` on a STARTTLS port. On a STARTTLS port, Sora shows `LOGINDISABLED` instead of `AUTH=PLAIN` until the client has switched to TLS, unless you set `insecure_auth = true`.
 
-Not supported: `QUOTA`, `COMPRESS`, `CATENATE`, `WITHIN`, `UNAUTHENTICATE`, `OBJECTID`, `SAVEDATE`, `MULTIAPPEND`. A client that needs one of these falls back to plain IMAP for that feature.
+Not supported: `QUOTA`, `COMPRESS`, `CATENATE`, `WITHIN`, `UNAUTHENTICATE`, `LIST-METADATA`, `OBJECTID`, `SAVEDATE`, `MULTIAPPEND`, among others. A client that needs one of these falls back to plain IMAP for that feature.
+
+Sora refuses the commands of an extension it does not advertise to a client, with `BAD [CLIENTBUG] ... is not supported` (or a similar `BAD` from the IMAP library). So a client that ignores the capability list cannot use a feature you switched off.
 
 ### Folders
 
 - Every account gets six folders on first login or first delivery: `INBOX`, `Sent`, `Drafts`, `Archive`, `Junk` and `Trash`. The last five carry their special-use role, so clients recognise them in any language.
 - The folder separator is `/`.
 - Folder names are case-insensitive. `Work` and `work` are the same folder, and you cannot have both. This matters when you import from a server that allowed both.
-- With shared mailboxes enabled, shared folders appear under the configured prefix (`Shared/` by default).
+- With shared mailboxes enabled, shared folders appear under the configured prefix (`Shared/` by default). The `Shared` folder itself only groups them: it holds no messages and cannot be selected.
 - Renaming INBOX moves all its messages into a new folder and leaves INBOX empty, as the IMAP standard requires.
 
 ### Messages and flags
@@ -49,8 +51,9 @@ Not supported: `QUOTA`, `COMPRESS`, `CATENATE`, `WITHIN`, `UNAUTHENTICATE`, `OBJ
 - **Attachment keywords**: on delivery and on save, Sora tags each message `$hasattachment` or `$hasnoattachment` (RFC 9979) when it can tell from the message structure. Clients that know these keywords can show an attachment icon without downloading the message.
 - **Flag colours**: when a client removes the flag (`\Flagged`) from a message, Sora also removes the RFC 9979 colour keywords, so a later flag shows in the default colour.
 - **Deleting**: an expunged message disappears from the client at once. Sora removes it from storage later, after the grace period in `[cleanup]`; see [Mail Storage](Mail-Storage).
-- **`\Recent`**: Sora tracks it in memory on each server. It is approximate when one account uses several servers, and it resets when a server restarts.
-- **Spam training**: moving a message into or out of `Junk` can train an external spam filter; see [Relay and Spam Training](Relay-and-Spam-Training).
+- **`\Recent`**: Sora tracks it in memory on each server. It is approximate when one account uses several servers, and it resets when a server restarts. IMAP4rev2 clients never see it.
+- **Spam training**: moving a message into or out of the `\Junk` folder can train an external spam filter (moving spam to Trash does not count as "not spam"); see [Relay and Spam Training](Relay-and-Spam-Training).
+- **Read-only folders**: a folder opened with `EXAMINE` cannot be changed: `STORE` and `MOVE` from it are refused.
 
 ### Fetching a message that is still uploading
 
@@ -93,7 +96,7 @@ POP3 serves the INBOX of the account and nothing else.
 - **The list is fixed per session**: Sora loads the INBOX listing at the first command that needs it. Mail delivered later shows up in the next session, and message numbers never shift within a session.
 - **Deleting**: `DELE` only marks a message. The marked messages are deleted when the client sends `QUIT`. If the connection drops before `QUIT`, nothing is deleted. Deleted messages disappear from IMAP too.
 - **No lock**: two POP3 sessions can open the same inbox at the same time. Clients that "leave messages on the server" work as expected.
-- **`EXPIRE`**: Sora tells clients how long the server keeps mail. It is `NEVER` unless `[cleanup] max_age_restriction` is set, in which case it is that age in whole days.
+- **`EXPIRE`**: Sora tells clients how long the server keeps mail. It is `NEVER` unless `[cleanup] max_age_restriction` is set, in which case it is that age in whole days, at least 1.
 - **Errors**: after 4 errors, failed logins included, the server closes the connection. Each error adds a short delay first.
 
 ## LMTP
@@ -107,7 +110,7 @@ Never expose LMTP to the internet. Sora admits only:
 - the networks in `[servers] trusted_networks`, when that list is set; or
 - loopback and the private ranges `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, when it is empty.
 
-Any other host gets `451 4.0.0 LMTP connections only allowed from trusted networks` and its MTA keeps the mail queued.
+A connection from any other host is closed at once, without a greeting, and Sora logs `connection rejected - not from trusted network`. The MTA sees a lost connection and keeps the mail queued.
 
 ### What the MTA sees
 
@@ -115,6 +118,8 @@ Any other host gets `451 4.0.0 LMTP connections only allowed from trusted networ
 - An unknown user gets `550 5.1.1 No such user here`. The MTA bounces the message.
 - A temporary problem (database, storage, timeout, maintenance) gets a `4xx` reply. The MTA keeps the message and retries; mail is not lost.
 - A message over `max_message_size` (50 MiB by default) gets `552 5.3.4`.
+- An invalid sender gets `553 5.1.7 Invalid sender`, an invalid recipient `553 5.1.3 Invalid recipient address syntax`.
+- A `MAIL` or `RCPT` parameter Sora does not implement (the DSN parameters `NOTIFY`, `ORCPT`, `RET`, `ENVID`, or `AUTH=`) gets `555 5.5.4`. Commands in the wrong order get `503 5.5.1`.
 - `SMTPUTF8` is supported, so addresses with non-ASCII local parts and Unicode domains are delivered.
 - `user+tag@example.com` is delivered to `user@example.com`.
 
@@ -127,14 +132,14 @@ Any other host gets `451 4.0.0 LMTP connections only allowed from trusted networ
 
 The built-in script does two things worth knowing:
 
-- Mail with `Yes` in its `X-Spam` header goes to `Junk`.
-- Mail to `user+tag@example.com` goes to a folder called `tag`, which Sora creates if needed. Anyone can therefore create a folder in an account by writing to a `+tag` address.
+- Mail with `Yes` in its `X-Spam` header goes to the folder with the `\Junk` role, or else a folder named `Junk`, or else INBOX.
+- Mail to `user+tag@example.com` goes to a folder called `tag` (in lower case), which Sora creates if needed. Anyone can therefore create a folder in an account by writing to a `+tag` address. A tag that names a shared folder goes to INBOX instead.
 
-If the MTA delivers the same message twice (for example after a lost reply), Sora answers `250` and does not store a second copy.
+If the MTA delivers the same bytes twice (for example after a lost reply), Sora answers `250` and does not store a second copy.
 
 ### Big messages on slow links
 
-The LMTP idle timeout (5 minutes) applies to each read, so a large message from an MTA that keeps sending is delivered however long the whole transfer takes.
+The LMTP idle timeout (`command_timeout`, 5 minutes by default) applies to each read, so a large message from an MTA that keeps sending is not cut off after a few minutes. One message transfer may take up to one hour as a whole.
 
 ## ManageSieve
 
@@ -155,7 +160,7 @@ ManageSieve lets clients (for example Thunderbird with a Sieve add-on, or Roundc
 | POP3 | 2 minutes (`auth_idle_timeout`) | 10 minutes (`command_timeout`) | 24 hours |
 | ManageSieve | 2 minutes (`auth_idle_timeout`) | 3 minutes (`command_timeout`) | 24 hours |
 
-LMTP has no login. It closes a connection that sends nothing for 5 minutes.
+LMTP has no login. It closes a connection that sends nothing for 5 minutes (`command_timeout`).
 
 An IMAP client in `IDLE` is not idle in this sense: the keepalive keeps it open. When a timeout fires, Sora says so before closing, for example `* BYE [UNAVAILABLE] Idle timeout, please reconnect`. Clients reconnect on their own.
 
@@ -179,7 +184,7 @@ See [Proxy and Routing](Proxy-and-Routing).
 | A client set to SSL/TLS cannot connect to port 143 or 110. | A TLS client on a plaintext port. Sora detects this and closes the connection with a hint. | Point the client at the TLS port (993, 995) or set it to STARTTLS. |
 | Some messages fail to open with "temporarily unavailable". | The body is still uploading from another server, or S3 is not reachable. | Check the upload queue and S3 health; see [Monitoring](Monitoring). |
 | A search fails with `NO [LIMIT]`. | The account hit the search rate limit. | Wait a minute, or raise `limits.search_rate_limit_per_min`; see [Search](Search). |
-| The MTA logs `451 4.0.0 LMTP connections only allowed from trusted networks`. | The MTA's address is not in `trusted_networks` (or the private ranges when the list is empty). | Add the MTA's address to `[servers] trusted_networks`. |
+| The MTA logs a lost connection to LMTP, and Sora logs `connection rejected - not from trusted network`. | The MTA's address is not in `trusted_networks` (or the private ranges when the list is empty). | Add the MTA's address to `[servers] trusted_networks`. |
 | Folders appear named after the `+tag` of an address. | The built-in Sieve script files `+tag` mail into a folder of that name. | Expected behaviour; see [Sieve and Vacation](Sieve-and-Vacation). |
 | New mail does not appear in a POP3 client until it reconnects. | Each POP3 session keeps the listing it loaded at the start. | Expected behaviour; the next session is up to date. |
 

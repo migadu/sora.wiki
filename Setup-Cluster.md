@@ -12,6 +12,7 @@ This page joins three Sora proxy nodes into one gossip cluster, so that per-user
 
 - A user may hold at most 20 IMAP connections in total, and 8 from one IP address, whichever proxy nodes they connect through. The same for POP3 and ManageSieve with the numbers you choose.
 - `sora-admin connections kick --user ...` closes the user's proxy sessions on all three nodes.
+- A client address that guesses passwords is slowed down and blocked on all three nodes, not only on the one it tried, and `max_connections_per_ip` counts its connections on all of them.
 - A user is sent to the same backend whichever proxy node they reach, and the assignment survives a proxy restart.
 - `node-01` is the leader. That only matters for Let's Encrypt, covered in [Let's Encrypt setup](Setup-Lets-Encrypt).
 
@@ -123,6 +124,14 @@ Do the same in the `pop3_proxy` and `managesieve_proxy` blocks, with numbers tha
 
 The LMTP proxy also honours `enable_affinity`, but never enforces per-user limits. Every key of these blocks is on [Proxies and Pools configuration](Config-Proxies-and-Pools).
 
+Two things are shared without any extra key once the cluster is on: `max_connections_per_ip`, if the block sets it, counts a client address over all three nodes, and `auth_rate_limit`, if enabled, shares IP blocks and failure counts as `[cluster.rate_limit_sync]` says (on by default; see [Cluster configuration](Config-Cluster#clusterrate_limit_sync)).
+
+Before restarting, check each node's file:
+
+```sh
+sora-admin config validate --config /etc/sora/config.toml
+```
+
 ## Step 5: open the gossip port
 
 The nodes talk on port 7946 over **both TCP and UDP**. Allow it between the three nodes and from nowhere else. With `ufw`, on `node-01`:
@@ -153,13 +162,13 @@ The first node starts alone and logs `Failed to join cluster peers (will retry i
 On each node:
 
 ```sh
-journalctl -u sora --since "10 min ago" | grep -E "Cluster manager initialized|Cluster members after join|Cluster leader changed|Successfully joined all peers|Failed to join"
+journalctl -u sora --since "10 min ago" | grep -E "Cluster manager initialized|Join returned|Cluster leader changed|Rejoined configured peers|Failed to join"
 ```
 
 You should see:
 
 - `Cluster manager initialized` with this node's `node_id`.
-- On the nodes that started after the first one, `Cluster members after join (expected 2+)` with the number of members found. On the first node, `Failed to join cluster peers`; it was alone when it started, and the others joined it later.
+- On the nodes that started after the first one, `Join returned - contacted peers` with the number of `members` found. On the first node, `Failed to join cluster peers`; it was alone when it started, and the others joined it later.
 - A last `Cluster leader changed` line with `new=node-01` on **every** node. This is the line that proves the cluster formed: a node that has not joined names itself.
 
 If one node still names itself as leader, it has not joined; see the problems below.
@@ -195,7 +204,7 @@ It answers with her `backend`, the same one `node-01` chose. `GET /admin/affinit
 
 ### Metrics
 
-On each node's metrics endpoint, `sora_connection_tracker_users{protocol="IMAP"}` should be the same on all three nodes after a few seconds, and `sora_connection_tracker_broadcast_queue_size` should stay near zero. See [Monitoring](Monitoring).
+On each node's metrics endpoint, `sora_connection_tracker_users{protocol="imap_proxy"}` should be the same on all three nodes after a few seconds, and `sora_connection_tracker_broadcast_queue_size` should stay near zero. See [Monitoring](Monitoring).
 
 ## Running the cluster
 
@@ -213,13 +222,14 @@ On each node's metrics endpoint, `sora_connection_tracker_users{protocol="IMAP"}
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Sora exits at startup with `cluster addr '...' must be a specific IP address reachable from other nodes` | `addr` is missing, `0.0.0.0`, `::` or `localhost`. | Set `addr` to the node's private IP address. |
-| Sora exits with `failed to create memberlist` | `addr` is a host name or an address this host does not have, or the port is in use. | Use the node's own IP address; check `ss -lntup \| grep 7946`. |
+| Sora exits at startup with `cluster addr '...' must be a specific IP address reachable from other nodes` | `addr` is missing, `0.0.0.0`, `::`, `localhost` or a host name. | Set `addr` to the node's private IP address. |
+| Sora exits with `failed to create memberlist` | `addr` is an address this host does not have, or the port is in use. | Use the node's own IP address; check `ss -lntup \| grep 7946`. |
 | Sora exits with `cluster secret_key is required when cluster mode is enabled` | No `secret_key`. | Add the key from step 1. |
 | Sora exits with `cluster secret_key must be 32 bytes` | The key was shortened or is not from `openssl rand -base64 32`. | Generate a new key, use it everywhere. |
-| `Failed to join cluster peers`, then `Cluster: Retry join failed` every 10 seconds | The peer is down, the firewall blocks TCP, or the keys differ. | Check the peer runs; `nc -zv 10.0.0.12 7946`; compare `secret_key` on both nodes. |
+| `Failed to join cluster peers`, then `Cluster: Configured peers are not members and could not be joined - retrying` | The peer is down, the firewall blocks TCP, or the keys differ. | Check the peer runs; `nc -zv 10.0.0.12 7946`; compare `secret_key` on both nodes. |
 | The nodes agree on the leader, but affinity is not shared and connection counts take up to half a minute to change on the other nodes | UDP 7946 is blocked. Joins, kicks and the 30-second state swap use TCP and still work; gossip uses UDP. | Open UDP 7946 both ways. |
-| `Cluster: Retry join - attempting to rejoin` every 10 seconds, although all nodes are up | A peer in the list is gone for good. | Fix `peers`, restart the node. |
+| `Cluster: Configured peers are not members and could not be joined - retrying`, although all nodes are up | A peer in the list is gone for good. | Fix `peers`, restart the node. |
+| `Cluster: Configured peers answer on an address no member advertises` | A peer is listed by an address other than its own `addr` (a NAT or public address, for example). | List each peer by its `addr`. |
 | `total_count` never goes above `local_count` | The cluster has not formed, or the two sessions use different protocols. | Check the leader lines. |
 | `max_connections_per_user` does nothing on a proxy | The cluster is off on that node. | Enable `[cluster]`; even a single proxy node needs it for this limit. |
 | A kick returns `503 Connection tracking not available (requires cluster mode)` | The node whose admin API you called runs no tracked listeners. | Call the admin API on a proxy node. |

@@ -46,19 +46,21 @@ sora-admin --config /etc/sora/config.toml credentials add \
 3. drops a `+tag`: `user+lists@example.com` logs in as `user@example.com`;
 4. treats anything after a **second** `@` as a suffix: `user@example.com@support`. A suffix that matches your master username makes it a master login (below). Through a proxy with remote lookup, the lookup service may use the suffix as a token. Anywhere else the suffix is ignored.
 
+A name that cannot be read this way fails like a wrong password, with the same reply, and counts as a failed login.
+
 ## Password schemes
 
 Sora reads the scheme from the start of the stored hash:
 
 | Stored hash starts with | Scheme |
 |---|---|
-| `$2a$`, `$2b$`, `$2y$`, `{BLF-CRYPT}` | bcrypt |
+| `$2a$`, `$2b$`, `$2y$`, `{BLF-CRYPT}`, `{CRYPT}` with a bcrypt hash | bcrypt |
 | `{SSHA512}`, `{SSHA512.b64}`, `{SSHA512.HEX}` | SHA-512 with salt |
 | `{SHA512}`, `{SHA512.b64}`, `{SHA512.HEX}` | SHA-512 without salt |
 
-These are the Dovecot names, so hashes moved from Dovecot keep working. Other schemes, such as `{SHA512-CRYPT}` or `$6$...`, are not supported: such an account cannot log in, and Sora logs `Database: unknown password hash scheme`.
+These are the Dovecot names, and as in Dovecot they are not case-sensitive, so hashes moved from Dovecot keep working. Other schemes, such as `{SHA512-CRYPT}`, `$6$...` or Argon2, are not supported. A login for such a hash gets a temporary failure ("try again later"), is not counted by the rate limiter, and Sora logs `Password hash cannot be verified` at ERROR.
 
-When you set a password, Sora writes **bcrypt** by default (`{BLF-CRYPT}$2a$12$...`). `--hash ssha512` on `sora-admin accounts create`, `accounts update` or `credentials add` writes salted SHA-512. You can also store a hash you computed elsewhere with `--password-hash`; Sora stores it as given, so check its prefix.
+When you set a password, Sora writes **bcrypt** by default (`{BLF-CRYPT}$2a$12$...`). `--hash ssha512` on `sora-admin accounts create`, `accounts update` or `credentials add` writes salted SHA-512. bcrypt uses at most 72 bytes, so a longer password is refused. You can also store a hash you computed elsewhere with `--password-hash`; Sora checks that it is one of the schemes above and refuses it otherwise.
 
 Prefer bcrypt. A SHA-512 hash costs one quick computation to check, so a stolen database can be guessed against fast. Sora never turns an SHA-512 hash into bcrypt by itself. To move an account to bcrypt, set its password again:
 
@@ -99,7 +101,7 @@ master_password = "a-long-random-secret"
 a1 LOGIN user@example.com@support a-long-random-secret
 ```
 
-This works for IMAP, POP3 and ManageSieve, on backends and on proxies. The suffix must match exactly, including case.
+This works for IMAP, POP3 and ManageSieve, on backends and on proxies. The suffix must match exactly, including case. On a backend, `master_sasl_allowed_networks` (below) limits this form too.
 
 **Master SASL, for proxies.** A proxy logs in to a backend with SASL PLAIN: its own `master_sasl_username` and `master_sasl_password` as the credentials, and the user's address as the "authorization identity" (the user to act as). Give every backend behind a proxy the same pair:
 
@@ -112,12 +114,12 @@ master_sasl_password = "another-long-random-secret"
 master_sasl_allowed_networks = ["10.20.0.5", "10.20.0.6"]
 ```
 
-`master_sasl_allowed_networks` limits master SASL logins to those source addresses. Sora checks the real TCP peer, which nobody can fake with a PROXY header or forwarded address, so list your proxy hosts. When it is empty, any host that knows the secret can use it, and Sora warns at startup.
+`master_sasl_allowed_networks` limits master logins of both kinds on that backend, master SASL and the master username form, to those source addresses. Sora checks the real TCP peer, which nobody can fake with a PROXY header or forwarded address, so list your proxy hosts. When it is empty, any host that knows the secret can use it, and Sora warns at startup. Proxies do not read this key.
 
 Good to know:
 
 - Sora refuses to start if a master username or master SASL username is set with an empty password.
-- A failed master login gets the same reply as a wrong password, so an attacker cannot confirm a guessed master username. The reason is logged at WARN, for example `master username authentication failed (invalid master password)`.
+- A failed master login gets the same reply as a wrong password, and takes as long, so an attacker cannot confirm a guessed master username or password. The reason is logged at WARN, for example `master username authentication failed (invalid master password)`.
 - The rate limiter counts master attempts against the master credential, never against the user it names. A wrong master password cannot lock out a user.
 - Clients cannot use master SASL through a proxy. It is for the proxy's own logins.
 - The master SASL keys and `master_sasl_allowed_networks` reload on SIGHUP; `master_username` and `master_password` need a restart.
@@ -137,7 +139,7 @@ tls = true
 enabled = true
 ```
 
-With `enabled = true` alone, all other settings take their defaults. It works on `imap`, `pop3`, `managesieve`, their proxies, and the HTTP User API.
+With `enabled = true` alone, all other settings take their defaults. It works on `imap`, `pop3`, `managesieve`, their proxies, the HTTP User API and the User API proxy. Behind a User API proxy, turn it on on the proxy and leave it off on the User API backends.
 
 ### What it counts
 
@@ -186,7 +188,7 @@ Without `exempt_networks`, the hosts in `[servers] trusted_networks` are exempt.
 
 ### Scope
 
-Each server block keeps its own counts in memory. Failures on IMAP do not count on POP3, and a restart forgets everything.
+Each server block keeps its own counts in memory. Failures on IMAP do not count on POP3, and a restart forgets everything. In [cluster mode](Clustering#password-guessing-protection), the IMAP, POP3 and ManageSieve proxies share their IP blocks and IP counts with the proxies of the same protocol on every node, so an attacker cannot move to another node or port for a fresh start.
 
 To see current blocks on a node:
 
@@ -205,15 +207,24 @@ The full table of settings is on [Authentication and Limits configuration](Confi
 
 ## Password changes and caches
 
-Sora caches recent logins to spare the database. Until a cached entry is dropped, it can answer a login for this long:
+Sora caches recent logins to spare the database: each backend and proxy listener in memory, and the proxies also on disk (`[auth_cache]`, SQLite). When a password changes, the old one must stop working everywhere.
 
-| Cache | An entry can answer for |
-|---|---|
-| Backend login cache | up to 30 seconds |
-| Proxy login cache | up to 5 minutes (`positive_ttl`) |
-| Proxy auth cache (`[auth_cache]`, SQLite on disk) | until the entry is 24 hours old (`max_age`), or until the user logs in through that node with a different password |
+Sora does this with a **credential change feed** in PostgreSQL. Database triggers record every changed password or address, every removed address, and every account that is deleted or taken out of service, however the change was made (`sora-admin`, the Admin API, or SQL by hand). Every node reads the feed every 5 seconds and:
 
-A password change, a removed address or a deleted account made through the [Admin API](Admin-API) or [`sora-admin`](Admin-Tool) takes effect at once across the cluster, whichever node or tool makes it: Sora drops the account's entries from all of these caches, and from the User API's login cache, on every node. See [Proxy and Routing](Proxy-and-Routing).
+1. drops the account's cached logins;
+2. if the account was deleted or taken out of service, ends its open sessions on that node. A password change alone leaves open sessions alone.
+
+So a changed password stops working on every node within about 5 seconds.
+
+Good to know:
+
+- A node uses no login cache until it has read the feed, at startup and after any failed read. Logins then go to the database: they still work, only without the cache.
+- A node that could not read the feed for 7 days or more empties all its caches and ends all its sessions before it uses the caches again.
+- The User API has no login cache. A token refresh fails after a password change, but a token already issued stays valid until it expires.
+- Credentials owned by a remote lookup service are not in the feed; their cache follows the lookup cache's lifetimes.
+- After restoring PostgreSQL from a backup, delete the auth cache file on every proxy node before letting logins in.
+
+Details: [AUTHENTICATION.md, section 12](https://github.com/migadu/sora/blob/main/docs/AUTHENTICATION.md#12-cached-logins-and-password-changes).
 
 ## Watching logins
 
@@ -221,6 +232,7 @@ Useful log lines (INFO level):
 
 - `authentication successful` with `method` (`main_db`, `cache`, `master` or `remotelookup`);
 - `authentication failed` with `reason` (`user_not_found`, `invalid_password`, `transient_error`);
+- WARN `authentication unavailable`: the password could not be checked (database down, or a stored hash Sora cannot read), so the client was told to try later;
 - `Auth rate limiter: IP+username blocked (Tier 1)` and `Auth rate limiter: IP blocked (Tier 2)`;
 - `Rehash: Successfully rehashed and updated password`;
 - `Slow password verification`, for any hash check over 100 ms. bcrypt at the default cost often takes that long, so this line is common.
@@ -239,7 +251,7 @@ Someone at that address keeps failing, and every login from it waits. A correct 
 The backend refused the proxy's master SASL login. Check that both sides have the same `master_sasl_username` and `master_sasl_password`, and that the proxy's address is in the backend's `master_sasl_allowed_networks`. The backend logs `master SASL credentials valid but source not in master_sasl_allowed_networks; rejecting` for the second case.
 
 **An account moved from Dovecot cannot log in.**
-Its hash may use a scheme Sora does not support, such as `{SHA512-CRYPT}`. The log shows `Database: unknown password hash scheme`. Set a new password, or import a bcrypt or SSHA512 hash.
+Its hash may use a scheme Sora does not support, such as `{SHA512-CRYPT}`. The client is told to try again later, and the log shows `Password hash cannot be verified`. Set a new password, or import a bcrypt or SSHA512 hash.
 
 **The old password still works after a change.**
 See [Password changes and caches](#password-changes-and-caches).

@@ -66,8 +66,8 @@ What the list does:
 | Effect | Detail |
 |---|---|
 | PROXY protocol | A listener with `proxy_protocol = true` takes connections only from these hosts. |
-| Forwarded client address | IMAP ID forwarding and POP3 or LMTP XCLIENT are honoured only from these hosts. |
-| Per-IP connection limit | These hosts do not count against `max_connections_per_ip`. |
+| Forwarded client address | IMAP ID forwarding and POP3 or LMTP XCLIENT are honoured only from these hosts. Behind a load balancer that sends PROXY headers, a client can replace its address only if its own address is in the list. |
+| Per-IP connection limit | These hosts do not count against `max_connections_per_ip`. Behind a PROXY header, the client the header names is counted, not the load balancer. |
 | Rate limiting | These hosts are exempt, unless `auth_rate_limit.exempt_networks` is set. |
 | LMTP backend | Only these hosts may deliver. **If the list is empty**, the LMTP backend accepts localhost and the private ranges instead. |
 | LMTP proxy | Only these hosts may deliver. An LMTP proxy with an empty list is reported at startup. |
@@ -96,11 +96,11 @@ Then every connection must come from a trusted host and start with a PROXY heade
 | `max_connections_per_user` | no limit | logged-in sessions of one account |
 | `max_connections_per_user_per_ip` | no limit | logged-in sessions of one account from one address |
 
-A connection over the total or per-IP limit is closed before any greeting, without a reason. This is on purpose: it does not tell a flooder where the limit is.
+A connection over the total or per-IP limit is closed before any greeting, without a reason. This is on purpose: it does not tell a flooder where the limit is. One exception: on the `imap`, `pop3` and `managesieve` backends, a client named by a PROXY header that is over its per-IP limit gets a short refusal (such as `* BYE [LIMIT] Too many connections`). Its connection came through a proxy or load balancer, and a silent close would look to a Sora proxy like a broken backend.
 
-The per-user limits are where they matter most on proxies. There they count across the cluster and need [cluster mode](Clustering); without it they are not enforced. On the backends they count per listener: the IMAP backend answers `NO [LIMIT] Maximum connections reached`, and the POP3 and ManageSieve backends refuse the login with a temporary error.
+The per-user limits are where they matter most on proxies. There they count across the cluster and need [cluster mode](Clustering); without it they are not enforced, and Sora warns at startup. On the backends they count per listener: the IMAP backend answers `NO [LIMIT] Maximum connections reached`, and the POP3 and ManageSieve backends refuse the login with a temporary error.
 
-Trusted hosts do not count against the per-IP limit, and a listener with `proxy_protocol = true` does not apply it.
+Trusted hosts do not count against the per-IP limit. On a listener with `proxy_protocol = true`, the limit counts the client each PROXY header names. Behind Sora proxies that send PROXY headers, set the backends' `max_connections_per_ip` to `0` or well above the proxies' own limit, or a client can be refused twice.
 
 For 30 seconds after start, each IMAP, POP3 and ManageSieve backend and each mail proxy accepts about 200 connections per second at most, to spread the reconnect wave after a restart.
 
@@ -145,14 +145,14 @@ Besides the rate limiter, some listeners close a connection that fails too often
 
 ## Memory and size limits
 
-**Session memory.** `limits.session_memory_limit` (default `100mb`, `0` for no limit) caps the message data one IMAP or POP3 session may hold at once. A request that does not fit gets a temporary error such as `NO [UNAVAILABLE] Message too large for the session memory limit` (IMAP) or `-ERR [SYS/TEMP] Message too large to retrieve in this session` (POP3). Raise it if legitimate users with large messages hit it; `sora_session_memory_limit_exceeded_total` counts the cases.
+**Session memory.** `limits.session_memory_limit` (default `100mb`, `0` for no limit) caps the message data one IMAP or POP3 session may hold at once. A message that can never fit gets a permanent error, `NO [LIMIT] Message too large for the session memory limit` (IMAP) or `-ERR [SYS/PERM] ...` (POP3), so clients stop retrying. A request that would fit once the session holds less gets a temporary one, `NO [UNAVAILABLE] Session memory limit reached, please try again later` or `-ERR [SYS/TEMP] ...`. Raise the limit if legitimate users with large messages hit it, and keep it above the LMTP `max_message_size`; `sora_session_memory_limit_exceeded_total` counts the cases.
 
 **Message and script sizes.**
 
 | Key | Applies to | Default | Over the limit |
 |---|---|---|---|
 | `append_limit` | IMAP | `25mb` | `NO [TOOBIG] ...` |
-| `max_message_size` | LMTP | `50mb` | `552 5.3.4 message size exceeds maximum allowed size of ... bytes` |
+| `max_message_size` | LMTP backend and proxy | `50mb` | `552 5.3.4 message size exceeds maximum allowed size of ... bytes`; the proxy refuses a `MAIL` whose declared `SIZE=` is too large |
 | `max_script_size` | ManageSieve | `16kb` | `NO (QUOTA/MAXSIZE)` |
 
 `0` does not mean "no limit" for `append_limit` or `max_message_size`: it gives the default. Size units are not case-sensitive: `25MB` is the same as `25mb`.
@@ -177,7 +177,19 @@ api_key = "a-long-random-token"      # sent as "Authorization: Bearer ..."
 
 `allowed_hosts` is checked against the real TCP peer; forwarded headers are ignored. The endpoint is always plain HTTP. Sora warns at startup if it is open on a public address. See [Logging and Metrics configuration](Config-Logging-and-Metrics).
 
-The Admin API refuses to start without an `api_key` of at least 16 characters, and the User API without a `jwt_secret` of at least 32 bytes. Keep the Admin API on a private address. See [HTTP APIs configuration](Config-HTTP-APIs).
+Domain metrics are on by default and show your mail domains. Per-user metrics are off by default and, when on, show a hashed prefix of each address unless `hash_usernames = false`.
+
+The Admin API refuses to start without an `api_key` of at least 16 characters, and the User API without a `jwt_secret` of at least 32 bytes. Keep the Admin API on a private address. For web clients of the User API, `allowed_origins = ["*"]` never allows credentials; list your own origins instead. See [HTTP APIs configuration](Config-HTTP-APIs).
+
+## Secrets and outgoing connections
+
+- `sora-admin config dump` masks passwords, keys and tokens, and the user name, password and query values in URLs, unless you pass `--mask-secrets=false`.
+- The URLs of the remote lookup service, the HTTP relay and the spam training endpoint are logged with those parts masked too. Passwords are never logged.
+- The remote lookup URL must be `https://` unless it points at the local host; Sora refuses to start otherwise.
+- Sora never follows HTTP redirects from the remote lookup service, the HTTP relay or the spam training endpoint, so a request and its token cannot be sent somewhere else.
+- The SMTP relay uses TLS with certificate checks by default. Turning either off for a remote host, or an `http://` relay URL to a remote host, gives a startup warning.
+
+Details: [SECURITY.md, section 13](https://github.com/migadu/sora/blob/main/docs/SECURITY.md#13-secrets-and-outgoing-connections).
 
 ## Encrypting stored mail
 
@@ -196,22 +208,29 @@ Bodies in S3 are then AES-256-GCM ciphertext. The copies on the node's disk (wai
 | Protection | Scope |
 |---|---|
 | `max_connections`; `max_connections_per_ip` on backends | each listener on each node |
+| `max_connections_per_ip` on IMAP, POP3 and ManageSieve proxies | the whole cluster (each listener without a cluster); see [Clustering](Clustering#per-ip-connection-limits) |
 | Per-user limits on proxies | the whole cluster |
 | Per-user limits on backends | each listener |
+| Login rate limits on IMAP, POP3 and ManageSieve proxies | IP blocks and counts: the whole cluster; name blocks: each listener |
+| Login rate limits elsewhere | each listener |
 | Search rate limit | each IMAP listener on each node |
 | Timeouts, memory and error limits | each connection |
+| Cached logins | dropped on every node within about 5 seconds of a password or account change |
 
 See [Clustering](Clustering).
 
 ## Startup warnings to look for
 
-After each configuration change, read the startup log. Sora refuses to start for the worst mistakes (PROXY protocol without trusted networks, a malformed `trusted_networks` entry, a master username without a password, weak API secrets) and warns about these:
+After each configuration change, read the startup log, or run `sora-admin config validate`. Sora refuses to start for the worst mistakes (PROXY protocol without trusted networks, a malformed address list entry, a master username without a password, weak API secrets, a plain `http://` remote lookup URL) and warns about these:
 
 - `plaintext authentication is allowed without TLS on a publicly reachable address; ...`
 - `metrics endpoint is served without access control on a publicly reachable address; ...`
 - `... master SASL enabled without master_sasl_allowed_networks; ...`
 - `trusted_networks includes whole private ranges ...`
 - `IMAP: command_timeout is at or above the protocol library's 35m read deadline; ...`
+- `Proxy: per-user connection limits are not applied without [cluster]: ...`
+- `[relay] smtp_tls = false: ...` and the other relay transport warnings
+- a key set on a server type that never reads it
 
 ## A hardening checklist
 

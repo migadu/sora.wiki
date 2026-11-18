@@ -8,7 +8,7 @@ This page is for contributors who run, write or debug Sora's integration tests. 
 - The servers run in the test process, on free ports on `127.0.0.1`. Message bodies go to a no-op S3 or to `FakeS3`, an in-memory S3 server. No external S3 is needed.
 - The database is a real PostgreSQL: `sora_test_db`, or the name in `SORA_TEST_DB_NAME`. The helpers migrate it when they connect.
 
-A few tests outside `integration_tests/` also carry the build tag: in `db`, `pkg/resilient`, `server`, `server/lmtp`, `server/lmtpproxy`, `server/proxy`, `tlsmanager` and `cmd/sora-admin`.
+Some tests outside `integration_tests/` also carry the build tag: in `cmd/sora`, `cmd/sora-admin`, `db`, `pkg/health`, `pkg/resilient`, `server` and several of its packages (`cleaner`, `imapproxy`, `lmtp`, `lmtpproxy`, `managesieve`, `managesieveproxy`, `pop3`, `pop3proxy`, `proxy`, `uploader`), and `tlsmanager`.
 
 ## The suite by area
 
@@ -28,19 +28,21 @@ A few tests outside `integration_tests/` also carry the build tag: in `db`, `pkg
 | `lmtp_connection_limits`, `pop3_connection_limits`, `managesieve_connection_limits`, `proxy_connection_limits` | `integration-tests-lmtp-connection-limits` and so on | Connection limits for the other servers and the proxies. |
 | `adminapi` | `integration-tests-adminapi` | The admin HTTP API, its delivery endpoint, account purges. |
 | `userapi` | `integration-tests-userapi` | The user HTTP API. |
-| `config` | `integration-tests-config` | Loading config files, IPv6 proxy addresses. |
-| `relay` | `integration-tests-relay` | The outbound relay client against an in-process SMTP server. No database. |
+| `config` | `integration-tests-config` | Loading config files, IPv6 proxy addresses, and the real `sora` program: SIGHUP handling and refused uploader settings. |
+| `relay` | `integration-tests-relay` | The outbound SMTP and HTTP relay clients against in-process servers, with and without TLS. No database. |
+| `delivery` | `integration-tests-delivery` | Delivery shared by LMTP and the admin API: Sieve actions, vacation, attachment keywords, delivery into shared mailboxes. |
+| `pools` | `integration-tests-pools` | Starts the real `sora` program from a config file with `[[pool]]` blocks. |
+| `tls` | `integration-tests-tls` | How every TLS listener picks its certificate and checks client certificates, and STARTTLS on the LMTP and ManageSieve proxies. |
+| `cmd/sora` | `integration-tests-sora` | How the server program turns a config into running services. |
 | `cmd/sora-admin` | `integration-tests-sora-admin` | `sora-admin` import and export, ACLs, purges, mailbox commands. |
-| `delivery` | part of `integration-tests` | Delivery shared by LMTP and the admin API: Sieve, vacation claims, attachment keywords. |
-| `pools` | part of `integration-tests` | Starts the real `sora` binary from a config file with `[[pool]]` blocks. |
-| `tls` | part of `integration-tests` | TLS and STARTTLS on the LMTP and ManageSieve proxies. |
+| the tagged tests next to the code | `integration-tests-packages` | The tagged tests in `db`, `pkg/...`, `server/...` and `tlsmanager` (listed above the table), in one run with a 30-minute limit. |
 
 ## Running the suite
 
 ### With make
 
 ```sh
-make integration-tests            # every package in the table, and every other integration-tagged package
+make integration-tests            # every target in the table
 make integration-tests-quick      # the same, IMAP with -short, without slowloris
 make integration-tests-lmtp       # one area
 make integration-tests-lmtp RACE=1
@@ -50,7 +52,7 @@ Each target first resets the test database (except `relay`), then runs `go test 
 
 **The reset disconnects everyone using the database and drops its schema.** Do not start a make target while another test run, yours or a colleague's, uses the same database.
 
-`make integration-tests` also runs `delivery`, `pools`, `tls`, and the tagged tests outside `integration_tests/`. To run absolutely everything without make:
+Each target resets the database named by `SORA_TEST_DB_NAME` (default `sora_test_db`), or by `DB_NAME` on the make command line: `make integration-tests DB_NAME=sora_test_db_mine`. To run everything without make:
 
 ```sh
 go test -tags=integration -count=1 -timeout=40m ./...
@@ -73,7 +75,7 @@ go test -tags=integration -count=1 -p 1 ./integration_tests/...
 
 ### Tests that run the real programs
 
-A few tests start `sora-admin` or `sora` as separate processes: four IMAP tests run `sora-admin`, and the `pools` test runs `sora`. They build the program from your working tree the first time they need it, into `integration_tests/sora-admin` or `integration_tests/sora`. Both files are ignored by git. `make build-test-sora-admin` builds the first one ahead of time. To use a binary you built yourself, set `SORA_ADMIN_BIN` or `SORA_BIN`.
+A few tests start `sora-admin` or `sora` as separate processes: four IMAP tests run `sora-admin`, and the `pools` test and some `config` tests run `sora`. They build the program from your working tree the first time they need it, into `integration_tests/sora-admin` or `integration_tests/sora`. Both files are ignored by git. `make build-test-sora-admin` builds the first one ahead of time. To use a binary you built yourself, set `SORA_ADMIN_BIN` or `SORA_BIN`.
 
 ## Writing an integration test
 
@@ -133,6 +135,7 @@ What each part does:
 | `SetupIMAPServerWithRealS3` | Send a message through a real upload and download, using `FakeS3`. |
 | `SetupSecondIMAPNode` | Start a second, independent IMAP server on the same database, to test behaviour across nodes. |
 | `SetupTestDatabase`, `CreateTestAccount`, `CreateTestAccountWithEmail` | Build your own setup. |
+| `SetupTestDatabaseWithOutage` | Get a database connection you can cut off and restore, to test what clients see while PostgreSQL is down. |
 | `GetRandomAddress` | Get a free `127.0.0.1` port. |
 | `server.WaitForUploads(t)` | Wait until the server's pending uploads are done. |
 | `server.FlushFTSQueue()` | Run full-text indexing now, before a body SEARCH. |
@@ -145,6 +148,7 @@ What each part does:
 - **Wait for readiness, not for time.** If you start a server yourself, poll its port until it accepts a connection. A fixed sleep fails on a busy machine. `waitForLMTPListener` in [`integration_tests/lmtp/lmtp_test.go`](https://github.com/migadu/sora/blob/main/integration_tests/lmtp/lmtp_test.go) is an example.
 - **Do not empty tables.** If a test must truncate tables or drop the schema, it needs a database of its own, like the `db` and `sora-admin` tests that use `sora_test_db_uploader` or `sora_test_db_admin`.
 - **Check that it compiles** with `go vet -tags=integration ./integration_tests/...`. It takes seconds and runs nothing.
+- **A new package needs a make target.** If you add a package with integration tests, add it to `make integration-tests`. A test of the Makefile fails until you do.
 
 ## Reading failures
 
@@ -170,6 +174,7 @@ A run that finishes in seconds instead of minutes is the usual sign.
 | `connection refused` on the first dial of a test | The server's listener was not up yet. Rerun the single test; if it passes alone, the test needs to wait for the port. |
 | `should have N item(s), but has N+1` on a list of accounts or similar | The test counts a shared table. Another package added a row meanwhile. Fix the test to look only for its own rows. |
 | `panic: test timed out after 20m0s` | The package ran out of time. The goroutine dump after it shows the test that was running. |
+| `sorry, too many clients already` | The tests opened more connections than PostgreSQL allows (100 by default). Run fewer packages at once (`-p 1`), or raise `max_connections` on your test server. |
 | `WARNING: DATA RACE` | A real data race, found by `-race`. The two stacks show the conflicting accesses. |
 | A failure in `TestConfigLoading` | It parses your local, git-ignored `config.toml`. Fix or move that file. |
 

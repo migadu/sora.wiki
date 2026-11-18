@@ -27,7 +27,7 @@ This page does not cover MX records, spam filtering, SPF, DKIM or DMARC, or subm
 
 Know these four facts before you configure Postfix:
 
-1. **Sora accepts LMTP connections only from trusted networks.** These are the addresses in `[servers] trusted_networks`. When that list is empty, Sora's LMTP server accepts the private ranges and localhost instead (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Any other client gets `451 4.0.0 LMTP connections only allowed from trusted networks` in reply to `LHLO`.
+1. **Sora accepts LMTP connections only from trusted networks.** These are the addresses in `[servers] trusted_networks`. When that list is empty, Sora's LMTP server accepts the private ranges and localhost instead (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Sora closes a connection from any other client right away, before the greeting, and logs `connection rejected - not from trusted network`. Postfix treats that as a temporary failure and retries.
 2. **One recipient per transaction.** Sora advertises `LIMITS RCPTMAX=1` and answers a second `RCPT TO` in the same transaction with `452 4.5.3 Maximum limit of 1 recipients reached`. Postfix would retry that recipient later; tell Postfix to send one recipient at a time instead.
 3. **Messages up to 50 MB by default.** Sora's `LHLO` answer lists `SIZE` with the limit in bytes, so Postfix learns it in advance. A `MAIL FROM` that declares a larger `SIZE` is refused at once with `552 5.3.4`; a larger message sent without a declaration is refused after `DATA` with `552 5.3.4 message size exceeds maximum allowed size of <n> bytes`.
 4. **Internationalized addresses work.** Sora advertises `SMTPUTF8` and also accepts non-ASCII addresses from a client that does not use the parameter.
@@ -239,10 +239,10 @@ Differences from talking to a backend directly:
 
 | Situation | Answer | Postfix does |
 |---|---|---|
-| Client not in trusted networks | `451 4.0.0 LMTP connections only allowed from trusted networks` (to `LHLO`) | Defers and retries |
+| Client not in trusted networks | No answer: the connection is closed before the greeting | Defers and retries |
 | Backend in maintenance | `451 4.3.2 Server in maintenance, try again later` (to `MAIL FROM`) | Defers and retries |
 | Sender address not valid | `553 5.1.7 Invalid sender` | Bounces |
-| Recipient address not valid | `553 5.1.3` | Bounces |
+| Recipient address not valid | `553 5.1.3 Invalid recipient address syntax` | Bounces |
 | No such user (or the account is deleted) | `550 5.1.1 No such user here` | Bounces, or refuses during SMTP with step 3 |
 | Database unreachable during the user lookup | `451 4.4.3 Temporary failure, please try again later` | Defers and retries |
 | Second recipient in one transaction | `452 4.5.3 Maximum limit of 1 recipients reached` | Retries that recipient later |
@@ -260,9 +260,8 @@ A Sieve `reject` in a user's script is also answered `250`: Sora drops the messa
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Postfix logs `said: 451 4.0.0 LMTP connections only allowed from trusted networks (in reply to LHLO command)` | The Postfix host is not in `[servers] trusted_networks`, or the list is empty and Postfix is not on a private address. | Add the Postfix host's address and restart Sora. |
-| Postfix logs `lost connection ... while receiving the initial server greeting` from an `lmtp_proxy` | The proxy closes connections from hosts not in its `trusted_networks`. | Add the Postfix host to `trusted_networks` on the proxy node. |
-| The same symptom from a backend | `proxy_protocol = true` on the LMTP listener: Sora waits for a PROXY header Postfix never sends. | Turn `proxy_protocol` off on the listener Postfix uses. |
+| Postfix logs `lost connection ... while receiving the initial server greeting`, and Sora logs `connection rejected - not from trusted network` (`LMTP Proxy: Connection rejected - not from trusted network` on a proxy) | The Postfix host is not in `[servers] trusted_networks` on that node (backend or `lmtp_proxy`), or the list is empty and Postfix is not on a private address. | Add the Postfix host's address and restart Sora. |
+| The same Postfix message, without that Sora log line | `proxy_protocol = true` on the LMTP listener: Sora waits for a PROXY header Postfix never sends. | Turn `proxy_protocol` off on the listener Postfix uses. |
 | Mail to several users of one domain is slow, and Postfix logs `452 4.5.3 Maximum limit of 1 recipients reached` | Postfix sends several recipients per transaction. | Set `lmtp_destination_recipient_limit = 1` (or `<service>_destination_recipient_limit = 1` for your own service). |
 | Large messages bounce with `552 5.3.4` | The message is above Sora's `max_message_size`. | Raise `max_message_size`, or lower Postfix's `message_size_limit` so Postfix refuses such mail during SMTP. |
 | A new account's mail is refused with `550` by Postfix for a while after creation | Postfix cached an earlier "no such user" answer from address verification. | Set `address_verify_negative_cache = no`, or wait for the cache entry to be refreshed. |

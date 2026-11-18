@@ -21,7 +21,7 @@ These are the directories you will open most:
 | `cmd/sora-admin` | The admin tool. |
 | `config` | Every config key, its default, and validation. |
 | `db` | All SQL. One file per area: `mailbox.go`, `message.go`, `search.go`, `fts.go`, ... |
-| `db/migrations` | The schema migrations, numbered `000001` to `000058` (there is no `000032`). |
+| `db/migrations` | The schema migrations, numbered from `000001` upwards. Two numbers are unused (`000032` and `000063`), which is harmless. |
 | `pkg/resilient` | Wrappers around `db` and `storage` that add timeouts, retries and circuit breakers. Server code calls these. |
 | `server` | Pieces all protocol servers share: sessions and logging, connection limits, rate limiting, PROXY protocol, gossip. |
 | `server/imap`, `server/pop3`, `server/lmtp`, `server/managesieve` | The protocol servers. In `server/imap` there is one file per command: `status.go`, `select.go`, `fetch.go`, ... |
@@ -31,6 +31,7 @@ These are the directories you will open most:
 | `storage`, `cache` | The S3 client and the local body cache. |
 | `logger` | The logger every package uses. |
 | `integration_tests` | End-to-end tests, one package per area. |
+| `testutils` | Small helpers for tests that need less than a running server. |
 
 [HACKING.md, section 1](https://github.com/migadu/sora/blob/main/docs/HACKING.md#1-repository-layout) describes every package in one line.
 
@@ -114,11 +115,18 @@ Code that runs before a session exists, such as the accept loop or a constructor
 
 ### A new configuration key
 
-Add the field to the right struct in `config/config.go`, give it a default in code (not only in `config.toml.example`), document it in `config.toml.example` and the reference doc, and decide whether a SIGHUP reload should apply it. See [Configuration Overview](Configuration-Overview).
+1. Add the field to the right struct in `config/config.go`.
+2. Give it a default in code, not only in `config.toml.example`.
+3. If only some server types use it, add it to the table that lets Sora warn about the key in the wrong kind of `[[server]]` block (`serverTypeKeys`, `serverTableKeys` or `serverLimitKeys`).
+4. If it is a password, key or token, tag the field `secret:"true"`, so `sora-admin config dump` masks it. A test fails for a secret-looking setting without the tag.
+5. Decide whether a SIGHUP reload should apply it.
+6. Document it in `config.toml.example` and the reference doc. A test fails when the example shows a `[[server]]` key the loader does not read.
+
+[HACKING.md, section 8](https://github.com/migadu/sora/blob/main/docs/HACKING.md#8-adding-a-configuration-key) has the details. For the keys themselves, see [Configuration Overview](Configuration-Overview).
 
 ### A new database migration
 
-1. Add two files with the next number: `db/migrations/000059_short_name.up.sql` and `000059_short_name.down.sql`. They are embedded into the binaries automatically.
+1. Add two files with the next free number, for example `db/migrations/000074_short_name.up.sql` and `000074_short_name.down.sql`. Find the highest number with `ls db/migrations | tail -2`. The files are embedded into the binaries automatically.
 2. Keep each file re-runnable (`IF NOT EXISTS`, `IF EXISTS`). One file runs as one transaction, so `CREATE INDEX CONCURRENTLY` must be alone in its file.
 3. For big tables, write the operator's steps into a comment at the top of the file.
 4. Before you open the pull request, check that nobody else took the same number.
@@ -144,7 +152,18 @@ go mod tidy
 GOWORK=off go build ./...
 ```
 
-go-smtp and go-message are pulled in through `replace` lines in `go.mod`, because their forks keep the original module names. Bump those with `go mod edit -replace=...` instead. See [HACKING.md, section 3](https://github.com/migadu/sora/blob/main/docs/HACKING.md#3-dependencies-and-the-migadu-forks).
+go-smtp and go-message are pulled in through `replace` lines in `go.mod`, because their forks keep the original module names. Both point at release tags of the forks. Bump those with `go mod edit -replace=...` instead:
+
+```sh
+go mod edit -replace=github.com/emersion/go-smtp=github.com/migadu/go-smtp@<new tag>
+go mod tidy
+```
+
+See [HACKING.md, section 3](https://github.com/migadu/sora/blob/main/docs/HACKING.md#3-dependencies-and-the-migadu-forks).
+
+### Updating other dependencies
+
+After `go get -u`, check the SQLite driver. `modernc.org/sqlite` must run on the exact `modernc.org/libc` and `modernc.org/memory` versions it was built with, and `go get -u` moves them past those. Look the versions up with `go mod graph | grep -E '^modernc.org/sqlite@v[^ ]+ modernc.org/(libc|memory)@'` and require exactly those. [HACKING.md, section 3.3](https://github.com/migadu/sora/blob/main/docs/HACKING.md#33-the-sqlite-driver-and-its-libc) has the steps.
 
 ## Making and sending a change
 
@@ -163,7 +182,8 @@ go-smtp and go-message are pulled in through `replace` lines in `go.mod`, becaus
 
    [Testing Overview](Testing-Overview) explains what each tier needs.
 5. Write the commit message in the style of the history: `type(scope): summary`, for example `fix(imap): ...`, `test(proxy): ...` or `chore(deps): bump ...`.
-6. Open a pull request against `main` and say which tests you ran. The repository has no CI, so the reviewer depends on that list.
+6. Open a pull request against `main` and say which tests you ran. GitHub runs no tests on a pull request, so the reviewer depends on that list.
+7. Use closing keywords (`Fixes #N`, `Closes #N`, ...) only for the Sora issues the pull request resolves. Refer to a pull request in a fork without a keyword, for example `Depends on migadu/go-imap#227`: GitHub would otherwise close that pull request unmerged when yours merges. The only check GitHub runs, `Closing references`, fails a pull request that breaks this rule. You can run it yourself: `go run ./scripts/check-closing-refs < body.md`.
 
 ## Building release binaries
 

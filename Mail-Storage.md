@@ -45,7 +45,7 @@ If a body cannot be read right now, IMAP answers `NO [UNAVAILABLE]` and the clie
 Each body is named by its **content hash**, a BLAKE3 hash of the stored bytes. This gives some deduplication, but less than you might expect:
 
 - **Within one account, messages with the same body share one S3 object.** COPY and MOVE never write a new object, and saving the exact same bytes again with APPEND does not either.
-- **Accounts never share objects.** Every account's bodies are under its own address.
+- **Accounts do not share objects on purpose.** Every account's bodies are under its own address. The one exception: when an address moves from one account to another, both accounts can end up using the same object. Sora then deletes it only when neither uses it any more.
 - **Incoming mail is not deduplicated.** Each delivery gets its own `Received:` header with a unique ID and a timestamp, so two deliveries of the same message are never the same bytes.
 
 Plan your bucket size for one object per delivered message.
@@ -86,6 +86,8 @@ Sora deletes mail in two steps, so a mistake can be undone.
 1. **Expunge.** A client expunges a message, moves it to another folder, or (in POP3) deletes it and quits. Sora marks the message deleted. Clients no longer see it.
 2. **Removal.** The **cleanup worker** runs every `wake_interval` (1 hour by default). Once a body has been expunged for longer than `grace_period` (14 days by default), and no other message of the same account still uses it, the worker deletes the S3 object and then the message rows.
 
+Removal only happens once you turn on message-body deletion; see [Turning on deletion](#turning-on-deletion) below.
+
 | When (defaults) | What happens | Can you undo it? |
 |---|---|---|
 | Day 0 | The message is expunged and disappears from the folder. | Yes, restore it. |
@@ -103,11 +105,28 @@ sora-admin --config /etc/sora/config.toml messages list-deleted --email alice@ex
 sora-admin --config /etc/sora/config.toml messages restore --email alice@example.com ...
 ```
 
-The Admin API has the same functions (`GET /admin/accounts/{email}/messages/deleted`, `POST /admin/accounts/{email}/messages/restore`). See [Admin Tool](Admin-Tool) and [Admin API](Admin-API) for the options. A restore recreates the folder if it was deleted.
+The Admin API has the same functions (`GET /admin/accounts/{email}/messages/deleted`, `POST /admin/accounts/{email}/messages/restore`). See [Admin Tool](Admin-Tool) and [Admin API](Admin-API) for the options. A restore recreates the folder if it was deleted. The restored message comes back as a new message, with a new UID, so mail clients see it arrive again.
 
 ### Deleting a folder
 
-An IMAP `DELETE` of a folder returns at once. The next cleanup cycle expunges the folder's messages and removes it. The bodies then wait the normal grace period.
+An IMAP `DELETE` of a folder returns at once. The next cleanup cycle expunges the folder's messages and removes it. The bodies then wait the normal grace period. While deletion is off, the folder stays hidden and is removed once you turn deletion on.
+
+### Turning on deletion
+
+Deleting a body from S3 cannot be undone, so Sora is careful about it:
+
+- **One lock per body.** Uploads, copies, restores and deletes of the same body take a lock in PostgreSQL, so a delete can never remove a body that is being written.
+- **Every delete is written down first.** Before Sora asks S3 to delete a body, it records the delete in the database. If the answer is lost (a timeout, an S3 error, a crash), the record stays and the body is **quarantined**: nothing uploads, copies or restores it until you check it and clear the record with `sora-admin verify body-deletions --reconcile`.
+- **A switch.** Deletion is **off by default**. While it is off, mail is delivered, read and uploaded as usual, but nothing is removed: expunged mail, deleted folders and deleted accounts stay, and purges wait. S3 usage keeps growing.
+
+To turn it on, set this on every backend and in the config `sora-admin` uses, and restart:
+
+```toml
+[s3]
+body_deletion_protocol = "global-hash-v1"
+```
+
+On a new installation you can do this before the first start. If you upgrade from a release that locked bodies per account, first follow the upgrade steps in [OPERATIONS.md, Message-body deletion](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#16-message-body-deletion): old and new versions must never delete at the same time. The design is in [STORAGE.md, How deletions are made safe](https://github.com/migadu/sora/blob/main/docs/STORAGE.md#95-how-deletions-are-made-safe).
 
 ## Retention
 
@@ -120,7 +139,8 @@ max_age_restriction = "365d"
 
 Each cleanup cycle then expunges every message older than that, in every folder of every account. Some things to know:
 
-- The age counts from when Sora stored that copy. A COPY or MOVE creates a new copy, so it starts the clock again. The message's `Date:` header does not matter.
+- The age counts from when Sora stored that copy. A COPY, a MOVE or a restore creates a new copy, so it starts the clock again. The message's `Date:` header does not matter.
+- Expunging works even while deletion is off; only the later removal waits.
 - Expunged mail then waits the normal grace period. Mail is gone for good about `max_age_restriction + grace_period` after it arrived.
 - One cycle expunges for at most 30 seconds. A large backlog takes several cycles.
 
@@ -133,7 +153,7 @@ Sora is built to keep working through an S3 outage:
 - **Mail keeps arriving.** Bodies wait in the staging directory.
 - **Uploads pause.** After a round in which every upload failed, the upload worker waits 30 seconds, then longer each time, up to 10 minutes. The first successful upload ends the pause. Outage errors never count as failed attempts, so nothing is given up because of an outage.
 - **Reading.** Bodies in the cache, and bodies still in staging on the same node, can be read. Others answer `NO [UNAVAILABLE]` and clients retry.
-- **No mail is lost to the outage.** The cleanup worker does not give up on unuploaded mail while S3 is unhealthy, and its S3 deletes of expired mail fail and are retried later.
+- **No mail is lost to the outage.** The cleanup worker does not give up on unuploaded mail while S3 is unhealthy. A delete of expired mail that S3 never received is simply tried again later. One that S3 may have received (it timed out) leaves its bodies quarantined until you check them; see [Turning on deletion](#turning-on-deletion).
 - **After an hour**, each node logs `UploaderMonitor: ALERT - pending uploads are not reaching S3` once an hour.
 
 When S3 returns, the queue drains by itself, oldest first.
@@ -185,6 +205,8 @@ With the default 14-day grace period:
 | Day 14 | Its folders and messages are removed (messages are expunged). Sieve scripts and vacation records go. |
 | Day 28 | Its message bodies are deleted from S3. Then the account and its addresses are deleted, and the addresses are free again. |
 
+These stages run only while deletion is on. With deletion off, the account stays switched off and restorable.
+
 ### Purge
 
 A purge deletes an account and all its mail now, with no grace period. It cannot be undone.
@@ -201,6 +223,8 @@ or `DELETE /admin/accounts/alice@example.com?purge=true` on the Admin API, which
 
 The request switches the account off and marks it. A **purge worker** on any backend picks it up within `purge_poll_interval` (30 seconds by default), or at once when you asked on a backend. If the purge cannot finish (for example because S3 refuses deletes), the account stays switched off and the worker tries again later, waiting up to an hour between tries. The `sora-admin` commands run the purge themselves, so they need the `[s3]` settings in the config.
 
+While deletion is off, an Admin API purge request still switches the account off, but the purge waits; the `sora-admin` purge commands refuse to run.
+
 Watch `sora_account_purge_oldest_pending_seconds`: if it keeps growing, purges are not being finished.
 
 ## What to back up
@@ -211,7 +235,7 @@ Watch `sora_account_purge_oldest_pending_seconds`: if it keeps growing, purges a
 | The S3 bucket | **Yes.** Use your provider's replication or versioning, or copy the bucket. |
 | `[s3] encryption_key`, if you encrypt | **Yes**, stored apart from the bucket. |
 | The config file and TLS keys | Yes. |
-| The staging directory | Keep it on durable disk instead. It holds mail for seconds, or for hours during an S3 outage. Do not use `tmpfs`, or a `/tmp` that is cleared at boot (the default is `/tmp/sora/uploads`). |
+| The staging directory | Keep it on durable disk instead. It holds mail for seconds, or for hours during an S3 outage. Do not use `tmpfs`, or a `/tmp` that is cleared at boot (the default is `/var/spool/sora/uploads`). |
 | The cache | No. |
 
 PostgreSQL and S3 backups are taken separately. The cleanup worker deletes a body only `grace_period` after it was last expunged, so a database restored to a point within the last grace period still finds all its bodies in the bucket (except those of purged accounts). See [STORAGE.md, What to back up](https://github.com/migadu/sora/blob/main/docs/STORAGE.md#14-what-to-back-up).
@@ -245,6 +269,12 @@ This node has had uploads waiting for over an hour. Look for the `Uploader: Uplo
 
 **`Cleanup: Upload instance never reported liveness`.**
 Queued uploads belong to an instance ID that no running node uses, usually after a hostname change. Start a node with that `[uploader] instance_id` and the old staging directory, and it uploads them.
+
+**Expunged mail is never removed, and the bucket keeps growing.**
+Message-body deletion is off. The cleaner logs `Cleanup: message bodies and their candidate rows retained while S3 deletion is paused`. See [Turning on deletion](#turning-on-deletion).
+
+**Uploads, copies or restores of one message keep failing or waiting.**
+Its body may be quarantined after a delete with an unknown outcome. List quarantined bodies with `sora-admin verify body-deletions` and resolve them as [OPERATIONS.md](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#body-deletions-that-stay-quarantined) describes.
 
 **A deleted account's address cannot be used for a new account.**
 `an account with this email is in deletion grace period`: the soft-deleted account still reserves it. Wait until the cleanup worker removes the account, or purge it.

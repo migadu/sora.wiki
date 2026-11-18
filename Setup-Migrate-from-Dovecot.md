@@ -30,6 +30,7 @@ flowchart LR
 - **A working Sora installation** with PostgreSQL, S3 and the schema migrations applied. See [Single Server setup](Setup-Single-Server) or [Proxy and Backends setup](Setup-Proxy-and-Backends).
 - **A migration host** that can read the Dovecot maildirs and reach PostgreSQL and S3. This can be the Dovecot server itself. It needs the `sora-admin` binary of the same version as your Sora servers.
 - **Write access to each maildir.** The importer writes a small SQLite file, `sora-maildir.db`, into every maildir it reads, even in a dry run. If you must not touch the Dovecot files, import from a copy (for example an `rsync` of the mail directory).
+- **Who runs the import.** The importer protects itself against a mail user who changes their maildir while a privileged import runs: it follows a symbolic link on the way to the maildir only when root, you, or the owner of the target made it, and it reads files that not everyone may read only from directories their owner controls. On macOS, the BSDs and Linux with `fs.protected_hardlinks = 0`, it also keeps `sora-maildir.db` only in a directory that belongs to you and that no other user can write in or rename. The simplest setup is to run `sora-admin` as the mail user that owns the maildirs, or as root on a Linux host with the default `fs.protected_hardlinks = 1`. The full rules are in [IMPORT_EXPORT.md](https://github.com/migadu/sora/blob/main/docs/IMPORT_EXPORT.md#links-and-file-ownership).
 - **Maildir storage.** Find out how Dovecot stores mail. On Dovecot 2.3 and older:
 
   ```sh
@@ -37,9 +38,9 @@ flowchart LR
   ```
 
   `maildir:~/Maildir` (Maildir++, folders like `.Sent` and `.Work.2024`) is what the importer reads. Nested folder directories (Dovecot's `LAYOUT=fs`) work too. `mdbox` and `sdbox` are not maildir: convert them with Dovecot's own tools first.
-- **Compression.** If Dovecot's `zlib` plugin compresses mail, gzip and bzip2 files are read. zstd and lz4 files are refused; decompress them before importing.
-- **Password hashes.** Sora can check Dovecot hashes in these schemes: `{BLF-CRYPT}`, `{SSHA512}` (also `.b64`, `.HEX`) and `{SHA512}` (also `.b64`, `.HEX`), and bare bcrypt (`$2y$...`). Users with other schemes, such as `{SHA512-CRYPT}`, `{ARGON2ID}` or `{PLAIN}`, need a new password. See [Authentication](Authentication).
-- **Message size.** Messages larger than `[admin_cli] import_message_limit` are not imported. Unset, the limit is your IMAP server's `append_limit` (25 MB by default). Raise it for the migration if users have larger mail.
+- **Compression.** If Dovecot compresses mail (the `zlib` plugin, or `mail_compress` in Dovecot 2.4), gzip, bzip2, zstd and Dovecot's own lz4 files are read and decompressed. xz files and files in the standard LZ4 frame format are refused; decompress them before importing.
+- **Password hashes.** Sora can check Dovecot hashes in these schemes: `{BLF-CRYPT}`, `{CRYPT}` with bcrypt data, `{SSHA512}` (also `.b64`, `.HEX`) and `{SHA512}` (also `.b64`, `.HEX`), and bare bcrypt (`$2y$...`). Users with other schemes, such as `{SHA512-CRYPT}`, `{ARGON2ID}` or `{PLAIN}`, need a new password. See [Authentication](Authentication).
+- **Message size.** Messages larger than `[admin_cli] import_message_limit` are not imported. Unset, the limit is your IMAP server's `append_limit` (25 MB by default), or 50 MB when the config file has no IMAP server. Raise it for the migration if users have larger mail.
 - **A cut-over window.** For the final pass, each user's maildir must stop changing for a few minutes: no delivery, no IMAP or POP3 sessions on Dovecot.
 
 ## Step 1: Prepare a config file for the migration
@@ -85,7 +86,7 @@ while read -r email hash; do
 done < users.txt
 ```
 
-The tool does not check the hash. If it is in a scheme Sora cannot verify, the account is created but every login fails; set a password with `accounts update --password` instead.
+The tool checks the hash first. If it is in a scheme Sora cannot verify, or malformed, the command fails with `password hash cannot be verified` and no account is created; create that user with `--password` instead and tell them the new password.
 
 Add aliases, each with its own hash or password:
 
@@ -148,7 +149,7 @@ while read -r email dir; do
 done < mailboxes.txt
 ```
 
-Use `--jobs` and `--batch-size` to go faster on a fast network, or slower to spare the database.
+Use `--jobs` and `--batch-size` to go faster on a fast network, or lower them (or add `--delay 200ms`) to spare the database and S3. Ctrl+C stops an import safely: what was stored stays stored, and the next `--incremental` run continues.
 
 ## Step 5: Check the imported user
 
@@ -162,6 +163,8 @@ sora-admin --config /etc/sora/migrate.toml verify s3 --email anna@example.com
 ```
 
 If the user had other Sieve scripts in `~/sieve/`, add them with `sieve put` (they stay inactive).
+
+If some of this mail was imported earlier with an older `sora-admin`, `verify s3 --deep` reports bodies stored under their SHA-256 digest. Move them to the normal key with `sora-admin import rekey --email ...` (see [IMPORT_EXPORT.md](https://github.com/migadu/sora/blob/main/docs/IMPORT_EXPORT.md#14-import-rekey)) before you import again.
 
 ## Step 6: Catch-up passes
 
@@ -233,8 +236,10 @@ The `SELECT` answer should show `[UIDVALIDITY ...]` with the same number, and an
 | `account not found for ...` | The account does not exist in Sora. | Create it first (step 2). |
 | An error about `sora-maildir.db`, such as `failed to create messages table` | The user running `sora-admin` cannot write to the maildir. | Run as a user with write access, or import from a copy. |
 | `message too large` in the failed list | Larger than `[admin_cli] import_message_limit`. | Raise the limit and run again with `--incremental`. |
-| `zstd-compressed maildir file is not supported` | Dovecot compressed with zstd (or lz4). | Decompress those files, then run again with `--incremental`. |
+| `xz-compressed maildir file is not supported` or `lz4-compressed maildir file is not supported` | The files are xz, or in the standard LZ4 frame format (not Dovecot's lz4). | Decompress those files, then run again with `--incremental`. |
+| `refusing ...: ... is a symbolic link ...` | A link on the way to `--maildir-path` (or `--sieve`) was made by a user the importer does not trust for it. | Pass the directory the link leads to instead. |
+| `refusing to keep the maildir database in ...` | On this system another user could plant links next to `sora-maildir.db`. | Run as the maildir's owner, or import a copy that belongs to you. |
 | `preserved UID already in use in the target mailbox` | Sora already used that UID, usually for mail delivered after cut-over. | Import those files without `--dovecot` and `--preserve-uids` so they get new UIDs; list them with `--paths-file` and use `--incremental`. |
 | Log line `Mailbox not empty and UIDVALIDITY mismatch` | The folder already had messages in Sora before the import. | Its messages get new UIDs and clients resynchronise that folder. Import before Sora receives mail. |
 | Sieve script `imported-invalid`, inactive | The script does not compile with Sora's enabled extensions. | Fix it with `sora-admin sieve put` or over ManageSieve and activate it. See [Sieve and Vacation](Sieve-and-Vacation). |
-| Logins fail for some users | Their Dovecot hash scheme is not one Sora checks. | Set a new password with `accounts update --password`. |
+| `password hash cannot be verified` when creating an account | The Dovecot hash scheme is not one Sora checks. | Create the account with `--password` and give the user the new password. |

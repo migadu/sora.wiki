@@ -12,7 +12,7 @@ Sora always keeps metadata in PostgreSQL and bodies in S3, even on a laptop. [Ar
 
 ## Before you start
 
-- **Go 1.25.0 or later**, **git** and **make**. Sora's `go.mod` asks for Go 1.25.0.
+- **Go 1.26.0 or later**, **git** and **make**. Sora's `go.mod` asks for Go 1.26.0.
 - **Docker**, to run PostgreSQL and MinIO. You can use a PostgreSQL you already have instead; see step 2.
 - **Free ports** 5432 (PostgreSQL), 9000 and 9001 (MinIO), 1143 and 2424 (Sora), all on `127.0.0.1`.
 - **A way to send LMTP**: [swaks](https://jetmore.org/john/code/swaks/), or Python 3, which has an LMTP client built in.
@@ -113,12 +113,12 @@ addr = "127.0.0.1:2424"
 What each part does:
 
 - `[database.write]` is where Sora reads and writes metadata. With no `[database.read]`, it reads from the same server.
-- `[s3]` is where Sora keeps message bodies. `disable_tls = true` makes it talk plain HTTP to MinIO. All five keys are required as soon as you run an IMAP, POP3 or LMTP server.
+- `[s3]` is where Sora keeps message bodies. `disable_tls = true` makes it talk plain HTTP to MinIO. `endpoint` and `bucket` are required as soon as you run an IMAP, POP3 or LMTP server; the two keys go together (without them Sora would look for AWS credentials in the environment).
 - `[uploader] path` is the spool. A delivered message is written here first, and a background worker copies it to S3. Until that copy is done, this file is the only copy of the message body.
 - `[local_cache] path` keeps recently read bodies, so Sora does not fetch them from S3 every time.
 - Each `[[server]]` block starts one listener. Every block needs a `type`, a unique `name` and an `addr`.
 
-Both directories under `./data` are created when Sora starts. Without these two settings Sora uses `/tmp/sora/uploads` and `/tmp/sora/cache`.
+Both directories under `./data` are created when Sora starts. Without these two settings Sora uses `/var/spool/sora/uploads` and `/var/cache/sora/cache`, which your user usually cannot write to on a laptop.
 
 The IMAP server has no TLS, so Sora allows passwords in plain text on it. It does that on any listener without TLS, and warns when such a listener is on a public address; `127.0.0.1` is not. [Protocol Servers configuration](Config-Protocol-Servers) and [TLS configuration](Config-TLS) cover the real settings.
 
@@ -128,7 +128,7 @@ The IMAP server has no TLS, so Sora allows passwords in plain text on it. It doe
 ./sora-admin --config config.toml config validate
 ```
 
-It reads the file without connecting to anything and should end with:
+It runs the same checks as startup, without connecting to anything, and should end with:
 
 ```
 [OK] Configuration is valid!
@@ -196,7 +196,7 @@ with smtplib.LMTP("127.0.0.1", 2424) as lmtp:
 EOF
 ```
 
-Python prints `{}`, which means no recipient was refused. In the first terminal, Sora logs `message delivered` with `mailbox=INBOX`.
+Python prints `{}`, which means no recipient was refused. In the first terminal, Sora logs `message delivered` with `mailboxes=[INBOX]`.
 
 ### 9. Read it over IMAP
 
@@ -247,7 +247,7 @@ You have seen the message come back over IMAP. Two more checks show the storage 
 | LMTP answers `451 4.4.3 Temporary failure, please try again later` | Sora could not reach the database during delivery. | Read Sora's log in the first terminal. |
 | `curl` reports a login failure | Wrong password, or the account does not exist. | Check the password from step 7. |
 | `uploader status` shows pending uploads that do not go away | Sora cannot write to the bucket: it does not exist, or the keys are wrong. Sora's log shows the S3 error. | Create the bucket or fix `[s3]`. The uploader retries on its own. The message can still be read meanwhile, from the spool. |
-| A warning lists `unknown keys that will be ignored` | A typo in `config.toml`. | Fix the key; step 5 shows it too. |
+| A warning says `unknown key '<key>' will be ignored` | A typo in `config.toml`. | Fix the key; step 5 shows it too. |
 
 ## Clean up
 

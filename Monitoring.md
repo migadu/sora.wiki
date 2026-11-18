@@ -47,6 +47,7 @@ New messages are first written to the node's local staging directory and uploade
 | `sora_queue_depth{queue_type="s3_upload_failed"}` | Uploads that used up `[uploader] max_attempts` and were parked, all nodes together. Should be `0`. |
 | `sora_s3_operations_total` | S3 operations by `operation` and `status`. `status="error"` is a real failure; `not_found` and `canceled` are not. |
 | `sora_s3_operation_duration_seconds` | S3 latency per attempt. |
+| `sora_storage_retries_total` | S3 attempts repeated after a temporary failure. A rising rate means S3 is flaky, even while `status="error"` stays flat. |
 
 A temporary S3 error does not count toward `max_attempts`. So when S3 refuses this node for hours (a revoked key, an outage), nothing is parked: only the lag grows. Alert on the lag, not only on parked uploads.
 
@@ -235,6 +236,7 @@ What to do when one fires:
 | `SoraUploadBacklogStalled` | Look for S3 errors in the log (`UploaderMonitor: ALERT - pending uploads are not reaching S3`, `S3 PUT circuit breaker changed`). Check credentials and the bucket. |
 | `SoraDatabasePoolExhausted` | Compare `sora_db_pool_in_use_conns` with `max_connections` in `[database.write]` and look for slow queries in `sora_db_query_duration_seconds`. See [Database](Database). |
 | `SoraSearchIndexBehind` | Check the search worker in the log and database load. See [Search](Search). |
+| `SoraAccountPurgeStuck` | Check `[s3] body_deletion_protocol`: while it is `"paused"` (the default), purges wait. Otherwise check that a backend with S3 is running its purge worker. See [Running in Production](Running-in-Production#message-body-deletion). |
 | `SoraRemoteLookupFailing` | Check the lookup API itself and the `remotelookup:` log lines. |
 | `SoraPoolRoutingErrors` | The lookup API names a pool this proxy lacks, or answers without a pool and no `[[pool]]` has `default = true`. See [Proxies and Pools configuration](Config-Proxies-and-Pools). |
 
@@ -268,8 +270,10 @@ Have your log collector count these, or alert on them directly. The level is in 
 | `command failed` (WARN) | An IMAP command ended with a server-side error. |
 | `Connection limiter: Maximum total connections reached` (INFO) | A server hit `max_connections`. No metric counts this. |
 | `Connection tracker: Maximum connections per user reached` (INFO) | A user hit a per-user limit. |
-| `Config reload: ... requires restart to take effect` (INFO or WARN) | A `SIGHUP` found changes it could not apply. |
+| `Config reload: ... require restart to take effect` (INFO), `Config reload: servers.trusted_networks changed but requires restart ...` (WARN) | A `SIGHUP` found changes it could not apply; `fields` names them. |
 | `Config reload failed - keeping current config` (ERROR) | The edited file does not parse. |
+| `Config reload: ... is invalid and the server will not start with this config` (ERROR) | The edited file parses, but the next restart would refuse it. |
+| `Cleanup: message bodies and their candidate rows retained while S3 deletion is paused` (INFO) | Body deletion is paused, so S3 keeps growing. See [Running in Production](Running-in-Production#message-body-deletion). |
 
 For example, on a node that logs to a file:
 

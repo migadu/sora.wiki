@@ -120,11 +120,11 @@ Turn this on when a load balancer such as HAProxy, or a Sora proxy with `remote_
 | Key | Type | Default | Applies to | Meaning |
 |---|---|---|---|---|
 | `max_connections` | int | `0` (no limit); LMTP `1000` | all | Open connections on this listener. |
-| `max_connections_per_ip` | int | `0` (no limit) | IMAP, POP3, ManageSieve | Open connections from one address. Hosts in `trusted_networks` are exempt. Off when `proxy_protocol = true`. |
+| `max_connections_per_ip` | int | `0` (no limit) | IMAP, POP3, ManageSieve | Open connections from one client address. With `proxy_protocol = true`, the address the header names. A client whose own address is in `trusted_networks` is exempt. |
 | `max_connections_per_user` | int | `0` (no limit) | IMAP, POP3, ManageSieve | Logged-in sessions of one account on this server. |
 | `max_connections_per_user_per_ip` | int | `0` (no limit) | IMAP, POP3, ManageSieve | The same, from one address. |
 
-- A connection over `max_connections` or `max_connections_per_ip` is closed at once, without a greeting.
+- A connection over `max_connections` or `max_connections_per_ip` is closed at once, without a greeting. A client named in a PROXY header gets a refusal greeting instead, so the proxy in front fails only that client's login.
 - A login over a per-user limit is refused: IMAP answers `NO [LIMIT] Maximum connections reached`, POP3 and ManageSieve a temporary error (`-ERR [SYS/TEMP]`, `NO (TRYLATER)`).
 - The per-user limits on a backend count this one server only. On IMAP behind a proxy, the per-user-per-IP count uses the client's real address, as the proxy forwards it. Cluster-wide per-user limits belong on the proxies; see [Proxies and Pools configuration](Config-Proxies-and-Pools).
 - Set `max_connections` with your memory and file-descriptor limits in mind. A modest `max_connections_per_ip` (tens) catches a runaway client without hurting an office behind one address.
@@ -135,7 +135,7 @@ The security side of these limits is on [Security Features](Security-Features).
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `timeouts.command_timeout` | duration | IMAP `30m`, POP3 `10m`, ManageSieve `3m` | How long a client may stay silent between commands. |
+| `timeouts.command_timeout` | duration | IMAP `30m`, POP3 `10m`, ManageSieve `3m`, LMTP `5m` | How long a client may stay silent between commands. On LMTP, the longest wait for one read; it is not reloaded. |
 | `auth_idle_timeout` | duration | `2m` | How long an IMAP, POP3 or ManageSieve client may stay silent before it logs in. Written at the top level of the block, not under `timeouts`. |
 | `timeouts.absolute_session_timeout` | duration | `24h` | Longest session, however active. `"0"` removes the limit. |
 | `timeouts.min_bytes_per_minute` | int | `0` (off) | Slow-client guard; see below. |
@@ -212,7 +212,7 @@ enable_preview = true
 Advice:
 
 - Raise `append_limit` together with the size limits of your SMTP submission server, so a message a user can send can also be saved to Sent.
-- `session_memory_limit` must be at least as large as the biggest message users open, or such messages fail with `NO [UNAVAILABLE] Message too large for the session memory limit`.
+- `session_memory_limit` must be at least as large as the biggest message users open, or such messages fail with `NO [LIMIT] Message too large for the session memory limit`. Sora warns at startup and on reload when it is below an LMTP server's `max_message_size` in the same file.
 - Search costs and the search limits are explained on [Search](Search).
 - Turn previews on only if your webmail or clients use them. `PREVIEW (LAZY)` never touches S3; previews without LAZY can.
 
@@ -260,14 +260,16 @@ How matching works:
 - A filter matches when one of its JA4 patterns matches, **or** when its name and version patterns both match. A pattern left out counts as matching. A client that sends no `ID` never matches a name or version pattern.
 - Every matching filter applies.
 - The JA4 fingerprint comes from the TLS handshake (implicit TLS or STARTTLS), from a PROXY v2 header, or from a Sora proxy's `ID` forwarding. A JA4 filter therefore works before the client says anything, and even the greeting is filtered. A name filter applies when the client sends `ID`.
-- A pattern that does not compile skips the whole filter, with only a debug log line. Test new patterns.
+- Patterns are Go regular expressions. A pattern that does not compile, or an entry with none of `client_name`, `client_version` and `ja4_fingerprints`, stops startup; `sora-admin config validate` reports it too.
+- A filter never takes away an extension the connection has already enabled (with `ENABLE`, or CONDSTORE by using it).
 - When a filter applies, the session logs `capability filters applied` with the client and what was removed.
 
 Things to know about `disabled_caps` and `disable_caps`:
 
-- Only capabilities Sora lists itself can be removed: for example `IDLE`, `CONDSTORE`, `QRESYNC`, `ESEARCH`, `SORT`, `MOVE`, `NOTIFY`, `METADATA`, `LITERAL+`, `BINARY`, `PREVIEW`, `IMAP4rev2`. The full list is in [PROTOCOLS.md](https://github.com/migadu/sora/blob/main/docs/PROTOCOLS.md). `STARTTLS`, `LOGINDISABLED`, `AUTH=PLAIN`, `SASL-IR`, `UNSELECT`, `ENABLE`, `UTF8=ACCEPT`, `LIST-EXTENDED`, `ACL` and `APPENDLIMIT` cannot be removed.
-- IMAP4rev2 includes `IDLE`, `ESEARCH`, `MOVE`, `NAMESPACE`, `UIDPLUS` and several others. Removing one of these, with `disabled_caps` or with a client filter, also removes `IMAP4rev2`, so the client falls back to IMAP4rev1 and really loses the feature.
-- Never remove both `IMAP4rev1` and `IMAP4rev2`.
+- Only capabilities Sora lists itself can be removed: for example `IDLE`, `CONDSTORE`, `QRESYNC`, `ESEARCH`, `SORT`, `MOVE`, `NOTIFY`, `METADATA`, `LITERAL+`, `LIST-EXTENDED`, `BINARY`, `PREVIEW`, `IMAP4rev2`. Names are case-insensitive. The full list is in [PROTOCOLS.md](https://github.com/migadu/sora/blob/main/docs/PROTOCOLS.md#6-controlling-imap-capabilities). `STARTTLS`, `LOGINDISABLED`, `AUTH=PLAIN`, `SASL-IR`, `UNSELECT`, `ENABLE`, `UTF8=ACCEPT`, `ACL` and `APPENDLIMIT` cannot be removed. A name that removes nothing is logged at WARN at startup.
+- Removing a capability also removes what depends on it. IMAP4rev2 includes `IDLE`, `ESEARCH`, `MOVE`, `NAMESPACE`, `UIDPLUS` and several others: removing one of these also removes `IMAP4rev2`, so the client falls back to IMAP4rev1 and really loses the feature. Likewise `CONDSTORE` takes `QRESYNC` with it, `SORT` takes `SORT=DISPLAY` and `ESORT`, and `ESEARCH` takes `SEARCHRES`, `ESORT` and `MULTISEARCH`.
+- A client that uses a removed extension anyway gets `BAD [CLIENTBUG]`.
+- Removing both `IMAP4rev1` and `IMAP4rev2` stops startup. A client filter cannot remove `IMAP4rev1`.
 
 `additional_caps` exists for clients that switch features on by vendor token. For example, eM Client shows custom keywords as tags only for servers it believes are IceWarp, and `additional_caps = ["X-ICEWARP-SERVER"]` makes it believe so. Every client sees the token, so use it sparingly. Behind a proxy, set it on both the proxy and the backend blocks: the proxy shows its own before login, the backend's after.
 
@@ -290,7 +292,7 @@ limits.redirect_rate_limit = 100
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `max_message_size` | size | `50mb` | Largest incoming message. Larger ones get `552 5.3.4`. `"0"` also means 50 MiB. |
+| `max_message_size` | size | `50mb` | Largest incoming message. Larger ones get `552 5.3.4`. `"0"` also means 50 MiB. At most 2147483647 bytes. |
 | `limits.redirect_rate_limit` | int | `100` | Sieve redirects one account may make per window. Over it, the redirect is skipped and the message kept. `0` removes the limit. |
 | `limits.redirect_rate_window` | duration | `1h` | The window for the line above. |
 | `limits.max_redirect_hops` | int | `2` | A message redirected this many times is not redirected again (a mail-loop guard). `0` turns this check off. |
@@ -299,8 +301,8 @@ Advice:
 
 - Bind LMTP to a private or loopback address and keep it off the internet. Who may deliver is decided by `[servers] trusted_networks` (see above).
 - Keep `max_message_size` at or above your MTA's own size limit, or the MTA accepts mail that Sora then refuses.
-- LMTP has no login, so it reads no login key. Its idle timeout of 5 minutes applies to each read, so a large message that keeps arriving is not cut off.
-- `debug = true` logs each message's headers before Sieve runs. Use it only to debug filters.
+- LMTP has no login, so it reads no login key. Its idle timeout (`timeouts.command_timeout`, 5 minutes) applies to each read, so a large message that keeps arriving is not cut off; one transfer may take up to an hour.
+- `debug = true` writes the raw LMTP conversation, message content included, and logs each message's headers before Sieve runs. Use it only to debug.
 
 Sieve itself is configured in `[sieve]`; see [Config Sieve, Relay and Sharing](Config-Sieve-Relay-and-Sharing). Postfix setup is on [Postfix Delivery setup](Setup-Postfix-Delivery).
 
@@ -317,7 +319,7 @@ The Sieve extensions ManageSieve offers, and checks scripts against, come from `
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `listen_backlog` | int | `1024` when `0` | Length of the kernel's queue of connections waiting to be accepted. Raise it (4096 or more) on busy servers, together with the kernel's own limit (`net.core.somaxconn` on Linux). |
-| `debug` | bool | `false` | IMAP: writes the protocol conversation to the log, with passwords masked but message content included. LMTP: logs message headers before Sieve. No effect on POP3 and ManageSieve. Keep it off in production. |
+| `debug` | bool | `false` | IMAP: writes the protocol conversation to the log, with passwords masked but message content included. LMTP: writes the raw conversation and logs message headers before Sieve. No effect on POP3 and ManageSieve, where it gets a startup warning. Keep it off in production. |
 | `limits.max_auth_errors` | int | | Not read by these servers; it applies to proxies. |
 
 For 30 seconds after an IMAP, POP3 or ManageSieve listener starts, it accepts at most one connection every 5 milliseconds, so a restart does not hit the database with every client at once. This is fixed.
@@ -331,6 +333,8 @@ On SIGHUP, Sora re-reads the file and gives each running server its block, match
 | `imap`, `pop3` | `timeouts.command_timeout`, `timeouts.absolute_session_timeout`, `timeouts.min_bytes_per_minute`, `limits.session_memory_limit`, `master_sasl_username`, `master_sasl_password`, `master_sasl_allowed_networks` |
 | `managesieve` | the same timeouts, `max_script_size`, and the three master SASL keys |
 | `lmtp` | `max_message_size` |
+
+The master SASL keys are read at each login, so they also reach connections that have not logged in yet. LMTP reads `max_message_size` at every transaction, so open connections get the new value too; a value that does not parse keeps the old one, with a warning.
 
 Adding or removing a server block needs a restart. More on signals is on [Running in Production](Running-in-Production).
 

@@ -33,7 +33,7 @@ Its help asks you to stop Sora before `up`, `down` or `force`. Use it when you w
 
 ## Upgrading one server
 
-1. **Read the release notes.** Look for migrations on large tables, changed defaults and anything about the order of steps.
+1. **Read the release notes and the new migration files.** Look for migrations on large tables, changed defaults and anything about the order of steps. On a large database, several migrations must be prepared by hand first; the list is on [Database](Database#large-databases).
 2. **Back up PostgreSQL.** A migration can change data, and a backup is the only full way back.
 3. **Install the new binaries.** Copying them over the old ones is fine: the running process keeps the old binary until it restarts.
 
@@ -99,8 +99,12 @@ and Sora does not start. `sora-admin migrate version` shows `Dirty state: YES`. 
    - finish the rest of the migration by hand, then mark it done:
      `sora-admin --config ... migrate force N`
    - or undo what it did, then mark the migration before it as the current version:
-     `sora-admin --config ... migrate force <previous>`. The numbers have a gap (there is no `000032`), so use the number of the previous file that exists.
+     `sora-admin --config ... migrate force <previous>`. The numbers have gaps (there is no `000032` and no `000063`), so use the number of the previous file that exists.
 4. Start Sora. After forcing the previous version, it applies migration N again.
+
+**A migration that refused on purpose.** Some migrations (000059, 000062, 000070, 000073) check that you prepared a large database by hand, and refuse otherwise. Nothing was changed, but the version is still marked dirty. Do the preparation the file describes, force the previous version, and start again. Never force their own number to get past the check.
+
+**A failed `migrate down`** leaves the version one below, marked dirty. Finish what the `.down.sql` comment asks for, force the number of the migration you were reverting, and run `migrate down` again.
 
 [Database](Database) has more on failed and long migrations.
 
@@ -117,8 +121,18 @@ Choose the smallest step that works.
   sora-admin --config /etc/sora/config.toml migrate down --limit 2
   ```
 
-  `--limit N` reverts N migrations (one by default). `--all` reverts every migration down to the first; it is not a rollback tool, since it removes what every later migration added, data included. (The first migration's `.down.sql` is deliberately commented out, so the initial tables stay.) Read each `.down.sql` first: some delete data. For example, reverting `000055` drops the table of backends in maintenance, and reverting `000057` deletes vacation records the older schema cannot hold.
+  `--limit N` reverts N migrations (one by default). `--all` reverts every migration after the first; it is not a rollback tool, since it removes what every later migration added, data included. The first migration is never reverted. Read each `.down.sql` first: some delete data. For example, reverting `000055` drops the table of backends in maintenance, and reverting `000057` deletes vacation records the older schema cannot hold. Some cannot be undone at all: `000064` and `000065` rewrite METADATA entries for good, reverting `000068` gives the database a new identity when it is applied again, and `000072` refuses while S3 deletes are unresolved. The full list is in [DATABASE.md, Rolling back](https://github.com/migadu/sora/blob/main/docs/DATABASE.md#rolling-back).
 - **The backup.** Restore the database backup taken before the upgrade. Mail delivered since the backup is no longer in the database; see [Running in Production](Running-in-Production#backups).
+
+## Message-body deletion during upgrades
+
+Since the release that introduced the per-body lock, deleting message bodies from S3 is **off** until you set `[s3] body_deletion_protocol = "global-hash-v1"`. Older releases locked bodies per account, and an old and a new process must never delete at the same time. When you upgrade from such a release:
+
+1. Stop the old deleters (old backends' cleanup and purge, scheduled `sora-admin` purges and cleanups).
+2. Upgrade every backend and every `sora-admin` that imports, restores or rekeys, with deletion still paused.
+3. Once nothing old can run again, set `body_deletion_protocol = "global-hash-v1"` everywhere and restart.
+
+While deletion is paused, mail keeps flowing and nothing is lost, but nothing is removed either, and S3 grows. Roll back the same way: pause deletion everywhere first. The exact steps are in [OPERATIONS.md, Message-body deletion](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#16-message-body-deletion), and what the switch does is on [Mail Storage](Mail-Storage#turning-on-deletion).
 
 ## Changing hosts during an upgrade
 

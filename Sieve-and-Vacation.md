@@ -52,7 +52,7 @@ if envelope :matches :detail "To" "*" {
 
 In plain words:
 
-- Mail with an `X-Spam: Yes` header goes to **Junk**. Make your spam filter add that header for spam.
+- Mail with an `X-Spam: Yes` header goes to the user's **Junk** folder: the folder marked as Junk (the `\Junk` special-use attribute), even if the user renamed it. Make your spam filter add that header for spam.
 - Mail to `alice+shopping@example.com` goes to a folder called **shopping**, created if needed. This is plus addressing.
 - Everything else goes to INBOX.
 
@@ -83,12 +83,12 @@ Not available: `include`, `environment`, `duplicate`, `enotify`, `spamtest`, `vi
 - **redirect "address"**: forwarded through the relay queue, and not stored unless `:copy` or `keep` asks for a copy. See [Redirect](#redirect).
 - **discard**: dropped silently.
 - **reject** and **ereject**: treated exactly like `discard`. Sora never sends a bounce, so these cannot be used to create backscatter.
-- **setflag / addflag / fileinto :flags**: flags and keywords on the stored message. A keyword that is not a valid IMAP keyword is dropped and logged.
+- **setflag / addflag / fileinto :flags**: flags and keywords on the stored message. Each copy gets its own: a `fileinto` copy gets its `:flags` (or the flags set so far), the INBOX copy the flags at the end of the script. A keyword that is not a valid IMAP keyword is dropped and logged.
 - **vacation**: see [Vacation](#vacation).
 
 Good to know:
 
-- A script that files one message into several folders stores a copy in each.
+- A script that files one message into several folders stores a copy in each, up to 32 folders. A script that files into more fails, and the built-in decision is used.
 - `fileinto` and `redirect` combine: if a script does both, the message is filed and also forwarded.
 - `mailboxexists` is true only when the folder exists and the user may deliver into it.
 - To file into a shared folder, the user needs the insert right there ([Shared Mailboxes](Shared-Mailboxes)). `fileinto :create` with the name of an existing shared folder files into it, as without `:create`.
@@ -100,24 +100,25 @@ A script problem never loses mail. If the user's script does not compile, fails 
 Look for these log lines:
 
 - `failed to get/create sieve executor`: the stored script does not compile any more. This happens when you remove an extension a script uses. The whole script is skipped until the user fixes it.
-- `user sieve script evaluation error`: the script failed while running, for example by redirecting more than five times or by combining `reject` with `keep`.
+- `user sieve script evaluation error`: the script failed while running, for example by redirecting more than five times, filing into more than 32 folders, or combining `reject` with `keep`.
+- `Sieve fileinto "<name>" is unavailable or has no insert right; keeping in INBOX`: the script filed into a folder that does not exist, or into a shared folder the user may not add to.
 
 ## Redirect
 
-A redirect forwards the message through the relay queue on the backend; see [Relay and Spam Training](Relay-and-Spam-Training). It needs `[relay]` to be configured. Without a relay, the message is kept in INBOX.
+A redirect forwards the message through the relay queue on the backend; see [Relay and Spam Training](Relay-and-Spam-Training). It needs `[relay]` to be configured. Without a relay, the message is stored where the rest of the script puts it, or in INBOX.
 
 Sora skips a redirect, and keeps the message instead, when:
 
 - the message is a bounce (empty envelope sender);
 - it is automatic mail: an `Auto-Submitted` header other than `no`, `Precedence: bulk`, `junk` or `list`, or a `List-Id` header. **So mailing-list mail is never forwarded by Sieve;**
 - Sora has already redirected this message `max_redirect_hops` times (default 2);
-- the account has redirected 100 addresses in the last hour (`redirect_rate_limit` and `redirect_rate_window`).
+- the account has redirected 100 addresses in the last hour (`redirect_rate_limit` and `redirect_rate_window`). Only addresses that were actually queued count.
 
 The forwarded copy keeps the original envelope sender. Sora does not rewrite it (no SRS), so receivers that check SPF may reject it unless your relay rewrites the sender. Sora adds `X-Sora-Loop` (a hop count) and `X-Redirected-By` (the account that redirected it).
 
 If a redirected message comes back to the same account (it has `X-Sora-Loop` and a `Delivered-To` for that account), Sora refuses it with `550 5.4.6 routing loop detected (Delivered-To)`.
 
-A redirect without `:copy` is not stored locally. Until the relay accepts it, the queue file on the backend is the only copy.
+A redirect without `:copy` is not stored locally. Until the relay accepts it, the queue file on the backend is the only copy. Sora hands a redirect to the relay only after the delivery has stored everything it stores, so when a delivery fails and the sender retries, each address still gets the message once.
 
 ## Vacation
 
@@ -147,7 +148,7 @@ Sora remembers each reply by account, sender and **reply identity**. The identit
 ### What the reply looks like
 
 - `From`: the `:from` address if it is one of the account's own addresses, otherwise the account's primary address. A `:from` the account does not own is ignored, so users cannot send replies as someone else.
-- `Subject`: the `:subject`; without one, `Auto: ` followed by the original subject, or `Automated reply` when the original has no subject.
+- `Subject`: the `:subject`, even an empty one; without `:subject`, `Auto: ` followed by the original subject, or `Automated reply` when the original has no subject. At most 256 characters.
 - Headers that stop other auto-responders from answering: `Auto-Submitted: auto-replied`, `Precedence: bulk`, `X-Auto-Response-Suppress: All`.
 - `In-Reply-To` and `References`, so mail clients thread it with the original.
 - A `Message-ID` that ends in `@<this machine's hostname>`. Give each backend a fully qualified hostname; Sora warns at startup when it is not.
@@ -169,14 +170,14 @@ The reasons Sora skipped a reply are logged at debug level, as `[VACATION] suppr
 
 ## Managing scripts
 
-An account can have up to 100 scripts. One of them can be active; activating a script deactivates the others. Every way of saving a script checks that it compiles with the enabled extensions, so a broken script is refused when saved, not at delivery.
+An account can have up to 100 scripts. One of them can be active; activating a script deactivates the others. Every way of saving a script checks that it compiles with the enabled extensions, so a broken script is refused when saved, not at delivery. A script must be valid UTF-8 without NUL bytes, and a regular expression written as plain text must compile.
 
 | Tool | For | Script size limit |
 |---|---|---|
 | ManageSieve (`managesieve` server, port 4190 by convention) | Mail clients and webmail | `max_script_size`, default 16 KB |
 | User API `/user/filters` | Your own web or mobile app ([User API](User-API)) | 64 KB |
 | `sora-admin sieve list/show/put/delete/activate/deactivate/rename` | Operators ([Admin Tool](Admin-Tool)) | 64 KB |
-| `sora-admin import maildir` with `--sieve` | Moving from Dovecot ([Migrate from Dovecot](Setup-Migrate-from-Dovecot)) | |
+| `sora-admin import maildir` with `--sieve` | Moving from Dovecot ([Migrate from Dovecot](Setup-Migrate-from-Dovecot)) | 64 KB |
 
 For example, to put an operator-written script in place and turn it on:
 
@@ -197,7 +198,7 @@ sora-admin sieve activate --config /etc/sora/config.toml \
 
 ## Changing the extension list safely
 
-The extension list is read at startup; changing it needs a restart. Before you remove an extension:
+The extension list is read at startup; changing it needs a restart. `sora-admin config validate` warns about names Sora does not support. Before you remove an extension:
 
 1. Find out which stored scripts use it. A stored script that no longer compiles is skipped whole at delivery, so every rule in it stops working, not only the one that used the extension.
 2. Keep `fileinto`, `envelope`, `mailbox`, `subaddress` and `variables`.

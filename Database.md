@@ -2,7 +2,7 @@ This page is about running the PostgreSQL database behind Sora: what it holds, w
 
 ## What PostgreSQL holds
 
-Sora keeps everything except message bodies in PostgreSQL: accounts and their passwords, folders, one row per message with its headers and flags, Sieve scripts, vacation history, the S3 upload queue, and the full-text search index. Message bodies are in S3 ([Mail Storage](Mail-Storage)).
+Sora keeps everything except message bodies in PostgreSQL: accounts and their passwords, folders, one row per message with its headers and flags, Sieve scripts, vacation history, the S3 upload queue, the record of S3 deletes in flight, the feed of changed logins, and the full-text search index. Message bodies are in S3 ([Mail Storage](Mail-Storage)). The full list of tables is in [DATABASE.md, section 1](https://github.com/migadu/sora/blob/main/docs/DATABASE.md#1-what-sora-keeps-in-postgresql).
 
 Two things follow from that:
 
@@ -51,7 +51,9 @@ Every key is on [Database configuration](Config-Database).
 
 ## How many connections Sora opens
 
-Each Sora process keeps its own connection pools for every host in `hosts`, sized by that endpoint's `max_connections` and `min_idle_connections`. The pools only grow as load needs, but PostgreSQL (or PgBouncer) must be able to take the upper limit of every process together, plus `sora-admin` runs. Lower `max_connections` on the endpoints, or put PgBouncer in front, to stay within your server's `max_connections`.
+Each Sora process keeps its own connection pool for every host in `hosts`, sized by that endpoint's `max_connections` and `min_idle_connections`. **Without `[database.read]`**, each write host gets a second pool of the same size for reads, so one process may open up to twice `max_connections` to it. The pools only grow as load needs, but PostgreSQL (or PgBouncer) must be able to take the upper limit of every process together, plus `sora-admin` runs. Lower `max_connections` on the endpoints, or put PgBouncer in front, to stay within your server's `max_connections`.
+
+`sora-admin` imports and `import rekey` need at least 2 connections in the write pool, and use two per worker.
 
 ## Read replicas
 
@@ -89,7 +91,7 @@ In transaction mode:
 
 1. **Turn on prepared statement support.** Sora's driver prepares statements. Use PgBouncer 1.21 or later and set `max_prepared_statements` above zero, or you get errors like `prepared statement ... does not exist`.
 2. **Allow long idle transactions.** Some of Sora's transactions stay open on purpose while they hold a lock across an S3 call, and run a statement at least once a minute. Keep PostgreSQL's `idle_in_transaction_session_timeout` and PgBouncer's `idle_transaction_timeout` well above a minute, or off.
-3. **Size the pool.** These hold a server connection while they run: the cleanup cycle (two connections, on one node), an account purge (one per node), each IMAP COPY into a folder owned by another account, and migrations (two). Give Sora's user at least 2 connections plus headroom for normal traffic. A pool sized only for short IMAP and LMTP work can make deliveries wait behind the cleaner, especially during an S3 outage.
+3. **Size the pool.** These hold a server connection while they run: the cleanup cycle (two connections on one node, and a third for a moment per batch), an account purge (one per node), each IMAP COPY or MOVE into a folder owned by another account, `sora-admin` imports (two per worker), and migrations (two). Give Sora's user at least 3 connections plus headroom for normal traffic. A pool sized only for short IMAP and LMTP work can make deliveries wait behind the cleaner, especially during an S3 outage.
 Sora keeps no session state on a connection and only uses transaction-scoped advisory locks, so a transaction pooler cannot strand its locks.
 
 ## Migrations
@@ -130,6 +132,13 @@ On `main`, these need attention on a large database:
 | 000050 | Copy the old search table with `scripts/fts_v2_backfill.sql` if it has more than 25,000 rows; the migration refuses to run otherwise. |
 | 000051 | Build the new index `CONCURRENTLY`, then drop the seven old ones `CONCURRENTLY`. |
 | 000052 | Fix rows with very long subjects or addresses with `scripts/fix_oversized_header_columns.sql`, then build the index `CONCURRENTLY`. |
+| 000059 | Add `extra_addresses`, build the new header index `CONCURRENTLY`, then drop the old one. Upgrading through 000070 too: build its v3 index instead of v2. |
+| 000060, 000061, 000067 | Add the new column by hand with a short `lock_timeout`, so the lock does not queue behind a long query. |
+| 000062 | Build its index `CONCURRENTLY`. |
+| 000070 | Add `header_presence`, build the v3 header index `CONCURRENTLY`, then drop v2. Both indexes exist for a while: plan the disk space. |
+| 000073 | Add `message_id_raw`, then build its index `CONCURRENTLY`. |
+
+On more than 25,000 messages, 000059, 000062, 000070 and 000073 refuse to build indexes themselves: startup then stops with the version marked dirty, although nothing changed. Finish the work, force the previous version, and start again.
 
 Do this work on the primary, over a direct connection, off-peak, and run `ANALYZE` on what you built. The detailed steps are in [DATABASE.md, section 9](https://github.com/migadu/sora/blob/main/docs/DATABASE.md#9-migrations).
 
@@ -138,18 +147,21 @@ Do this work on the primary, over a direct connection, off-peak, and run `ANALYZ
 The version is left marked "dirty", and Sora refuses to start with `database is in a dirty migration state (version N). Manual intervention required`. A failed migration file is rolled back as a whole, so:
 
 1. Read the error in the log and fix its cause.
-2. Run `sora-admin migrate force <the previous version>`. Migration numbers have gaps (there is no 000032), so use the number of the previous file that exists.
+2. Run `sora-admin migrate force <the previous version>`. Migration numbers have gaps (there is no 000032 and no 000063), so use the number of the previous file that exists.
 3. Start Sora again.
+
+Never force a version to get past a migration that refused: its checks are what keep a blocking index build off a large table.
 
 ### Rolling back
 
-`sora-admin migrate down` exists, but it drops what the migration created, with its data. Reverting 000050, for example, deletes the body search index for good. Restore from a backup instead when you can.
+`sora-admin migrate down` exists, but it drops what the migration created, with its data. Reverting 000050, for example, deletes the body search index for good. Some migrations cannot be undone at all (000064 and 000065 rewrite METADATA entries), and 000072 refuses to be reverted while S3 deletes are still unresolved. Restore from a backup instead when you can. The list is in [DATABASE.md, Rolling back](https://github.com/migadu/sora/blob/main/docs/DATABASE.md#rolling-back).
 
 ## Backups and maintenance
 
 - **Back up the whole database** with your usual PostgreSQL tools (base backups with WAL archiving, or `pg_dump`). Bodies are in S3 and need their own plan; see [Mail Storage](Mail-Storage) and [Running in Production](Running-in-Production).
 - **Vacuum `messages` often.** Header search reads one index without touching the table, which is fast only while autovacuum keeps up. Sora updates each new message once more after its body is uploaded. On a busy server, consider `ALTER TABLE messages SET (autovacuum_vacuum_scale_factor = 0.01);`.
-- **Sora cleans up after itself.** The cleaner removes expunged messages after the grace period, deleted folders and accounts, expired and orphaned search entries, and old health records. No cron jobs are needed.
+- **Sora cleans up after itself.** The cleaner removes expunged messages after the grace period, deleted folders and accounts, expired and orphaned search entries, and old health records. No cron jobs are needed. Removing messages, folders and accounts waits until message-body deletion is turned on ([Mail Storage](Mail-Storage#turning-on-deletion)).
+- **Repair commands.** `sora-admin mailbox repair-unseen`, `mailbox repair-hierarchy` and `messages repair-references` fix data that older releases left inconsistent. Each one changes nothing without its apply flag ([Admin Tool](Admin-Tool)).
 - **Changes to `[database]` need a restart.** A reload does not apply them.
 
 ## Monitoring
@@ -169,7 +181,8 @@ In PostgreSQL, connections that sit `idle in transaction` for minutes are usuall
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `database is required for configured servers but not configured` at startup | No `[database.write]`. | Configure the write endpoint. |
+| `[database]: server "<name>" (<type>) needs the database, but it is not configured ...` at startup | No `[database.write]`. | Configure the write endpoint. |
+| `[database.write]: server "<name>" (<type>) needs the database, but [database.write] has no hosts` | Only `[database.read]` is configured. | Migrations and writes go to `[database.write]`: configure it too. |
 | `Failed to initialize resilient database` at startup | No write host could be reached. | The line before names the error: host, port, password or network. |
 | Nodes exit with `timed out waiting for another instance to complete migrations` | Another node is running a long migration. | Let it finish, then start them. Next time, run `sora-admin migrate up` first. |
 | `prepared statement ... does not exist` | PgBouncer in transaction mode without prepared statement support. | PgBouncer 1.21 or later, `max_prepared_statements` above zero. |

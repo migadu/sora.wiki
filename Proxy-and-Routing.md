@@ -33,7 +33,9 @@ For IMAP, POP3 and ManageSieve, a login through the proxy has two halves.
 
 Then the proxy forwards the backend's "OK" to the client and steps aside. From that point every command and response goes straight through, so the client sees the backend's capabilities and behaviour.
 
-The LMTP proxy has no login. For each recipient (`RCPT TO`) it finds the recipient's backend, connects, and forwards the command. The User API proxy forwards each HTTP request to the user's backend, and the backend checks the JWT token.
+Before the login, the proxy answers the client itself. The IMAP proxy, for example, sends its own greeting and capability list (you can add tokens with `additional_caps`) and answers `ID` with the `id_*` settings of its block. After the login the client sees the backend's capabilities.
+
+The LMTP proxy has no login. It answers `LHLO` and `MAIL` itself, and for each recipient (`RCPT TO`) it finds the recipient's backend, connects, and forwards the command. The User API proxy forwards each HTTP request to the user's backend, and the backend checks the JWT token.
 
 ## How a backend is picked
 
@@ -77,7 +79,7 @@ A lookup API is an HTTPS endpoint you run. For each login (and each LMTP recipie
 - `password_hash` is what the proxy checks the password against.
 - `server` pins the user to one backend. `pool` puts the user in a named pool. Neither means "you choose": the proxy routes the user as in the steps above, in its default pool. This last case is called **auth-only** mode.
 
-A `404` means "not a user here". With `lookup_local_users = true` the proxy then tries PostgreSQL, which lets you keep some users in the API and others in Sora. `401` and `403` mean "wrong password". A `5xx`, a timeout or a broken answer means the API is unavailable; a circuit breaker stops calling an API that keeps failing.
+A `404` means "not a user here". With `lookup_local_users = true` the proxy then tries PostgreSQL, which lets you keep some users in the API and others in Sora. `401` and `403` mean "this account may not log in", and the login fails like a wrong password. Anything else that is not a usable `200` (a `5xx`, another `4xx`, a timeout, broken JSON, a missing field) means the API is unavailable; a circuit breaker stops calling an API that keeps failing.
 
 When the API is unavailable, the answer is a temporary failure. Mail clients get a temporary error they can retry, and the attempt does not count as a failed login. Postfix gets `451 4.4.3`, so it keeps the message and retries. Plan your API's availability like your database's. [Proxies and Pools configuration](Config-Proxies-and-Pools#serverremote_lookup) lists the keys, and [PROXY.md](https://github.com/migadu/sora/blob/main/docs/PROXY.md#4-remote-lookup) the exact request and answer formats.
 
@@ -144,7 +146,11 @@ The backend sees connections from the proxy, not from the client. For logs, rate
 | `remote_use_id_command` | an IMAP `ID` command with `x-originating-ip` | IMAP |
 | `remote_use_xclient` | an `XCLIENT` command | POP3, LMTP |
 
-One is enough. The backend accepts any of them only from addresses in its `[servers] trusted_networks`, which is empty by default. List the proxies there, and only the proxies. A backend listener with `proxy_protocol = true` then requires the header on every connection.
+One is enough for the address. `ID` and `XCLIENT` also carry a few fields the PROXY header does not, such as a loop counter and the proxy's name, so by default the proxy sends every command you turn on. If your backends do not need those fields, `remote_skip_forwarding_with_proxy_protocol = true` leaves out IMAP `ID` and POP3 `XCLIENT` on connections that already send a PROXY header.
+
+The backend accepts any of them only from addresses in its `[servers] trusted_networks`, which is empty by default. List the proxies there, and only the proxies. A backend listener with `proxy_protocol = true` then requires the header on every connection.
+
+**Following one session.** Each proxy session has an ID, logged as `session=...` on the proxy. The proxy passes it to the backend (in the PROXY header, and in IMAP `ID` or POP3 `XCLIENT`), and the backend logs it as `proxy_session=...`. Search both logs for it to follow one client end to end. [PROXY.md](https://github.com/migadu/sora/blob/main/docs/PROXY.md#84-proxy-protocol) has the details.
 
 ## Caches a proxy keeps
 
@@ -154,7 +160,7 @@ One is enough. The backend accepts any of them only from addresses in its `[serv
 | Auth cache (`[auth_cache]`) | SQLite file | Database queries for password checks, after a restart | no |
 | Affinity cache (`[cluster.affinity] cache_path`) | SQLite file | The affinity map, so a restarted proxy routes users as before | no |
 
-A password change, credential removal or account deletion made through the Admin API or `sora-admin` stops the old credentials at the proxies at once, whichever node or tool makes it: both caches drop the account's entries. A password changed in your lookup API's own system reaches a proxy when its lookup cache entry expires, up to 5 minutes later.
+A password change, credential removal or account deletion in Sora's database stops the old credentials at the proxies within seconds, whichever node or tool makes it: every node with a database connection reads the changes from the database (normally every five seconds) and drops the account's entries from both caches. While a node cannot read those changes, it does not use its caches at all. A password changed in your lookup API's own system reaches a proxy when its lookup cache entry expires, up to 5 minutes later.
 
 ## Proxy nodes and the database
 
@@ -164,7 +170,9 @@ A node whose proxies all check users through the lookup API, none with `lookup_l
 - backend maintenance is not honored;
 - the auth cache is not used.
 
-A proxy node usually runs an `http_admin_api` server too: the proxies' view of backend health lives in that process, and `sora-admin health status --backends` reads it through the Admin API. [Proxy and Backends setup](Setup-Proxy-and-Backends) does this.
+A proxy node usually runs an `http_admin_api` server too: the proxies' view of backend health lives in that process, and `sora-admin health status --backends` reads it through the Admin API. The Admin API needs the database, so such a node connects to PostgreSQL (and then honors maintenance). [Proxy and Backends setup](Setup-Proxy-and-Backends) does this.
+
+The User API proxy needs the database only when its lookup has `lookup_local_users = true`.
 
 ## What to watch
 

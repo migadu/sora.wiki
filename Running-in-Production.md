@@ -1,11 +1,11 @@
-This page is for operators who run Sora for real users. It covers the service files, where the logs go and how to rotate them, what a reload and a restart do, the files Sora keeps on local disk, upgrades, backups, the network connections to allow, and a checklist to go through before you go live. It assumes Sora is already configured, for example as in [Single Server setup](Setup-Single-Server). The full reference, with every message and timing, is [OPERATIONS.md](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md).
+This page is for operators who run Sora for real users. It covers the service files, where the logs go and how to rotate them, what a reload and a restart do, the files Sora keeps on local disk, upgrades, backups, message-body deletion, the network connections to allow, and a checklist to go through before you go live. It assumes Sora is already configured, for example as in [Single Server setup](Setup-Single-Server). The full reference, with every message and timing, is [OPERATIONS.md](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md).
 
 ## The two programs
 
 - `sora` is the server. One process runs every listener in its config file: IMAP, POP3, LMTP, ManageSieve, the proxies, the HTTP APIs and the metrics endpoint. It takes three flags: `--config PATH` (default `config.toml` in the working directory), `--version` and `--help`.
 - `sora-admin` is the tool for operators. It reads the same config file and works on the database directly, or through the admin API for some commands ([Admin Tool](Admin-Tool)).
 
-Build both with `make build` (or `make build-linux-musl` for static Linux binaries, `make build-freebsd` for FreeBSD) and install them into `/usr/local/bin`. Check what is installed with `sora --version`. The running process logs the same version at startup, in the line `SORA application starting`.
+Build both with `make build` (or `make build-linux-musl` for static Linux binaries, `make build-freebsd` for FreeBSD) and install them into `/usr/local/bin`. Building needs Go 1.26 or later. Check what is installed with `sora --version`. The running process logs the same version at startup, in the line `SORA application starting`.
 
 `sora` stays in the foreground. It does not fork, write a pid file or tell systemd when it is ready. Let a service manager run it.
 
@@ -15,6 +15,7 @@ The repository ships `dist/sora.service`. Install it with:
 
 ```sh
 sudo install -m 0644 dist/sora.service /etc/systemd/system/sora.service
+sudo install -d -o sora -g sora -m 0750 /var/spool/sora
 sudo systemctl daemon-reload
 sudo systemctl enable --now sora
 ```
@@ -22,9 +23,16 @@ sudo systemctl enable --now sora
 What it does, and what you may need to change:
 
 - **Runs `/usr/local/bin/sora --config /etc/sora/config.toml` as user and group `sora`.** Create that user. The config file holds passwords, so make it `root:sora`, mode `0640`. Certificate and key files must be readable by the `sora` group too.
-- **Makes the file system read-only** (`ProtectSystem=strict`), except `/var/spool/sora`, `/var/cache/sora`, `/var/lib/sora` and `/var/log/sora` (`ReadWritePaths=`). All four must exist, or the unit fails with status `226/NAMESPACE`. Every path Sora writes must be inside them; see [Files on local disk](#files-on-local-disk).
+- **Makes the file system read-only** (`ProtectSystem=strict`), except four directories:
+  - `/var/spool/sora`: the upload spool and the relay queue. Create it yourself at install (the command above); the unit does not start while it is missing.
+  - `/var/cache/sora`: the local cache and the auth cache.
+  - `/var/lib/sora`: the Let's Encrypt fallback copy.
+  - `/var/log/sora`: a log file, if you use one.
+
+  systemd creates the last three at every start, owned by `sora` with mode 0750. Every path Sora writes must be inside these four. The defaults already are; see [Files on local disk](#files-on-local-disk).
+- **Gives Sora a private `/tmp`** (`PrivateTmp=true`), which systemd deletes whenever the service stops. Keep nothing Sora needs under `/tmp`.
 - **Lets the `sora` user bind ports below 1024** (`AmbientCapabilities=CAP_NET_BIND_SERVICE`), such as 143, 993 and 995.
-- **Raises the open file limit** to 65536. Each client connection is a file descriptor.
+- **Raises the open file limit** to 65536. Each client connection is a file descriptor, and a proxy connection uses two.
 - **Restarts on failure** after 5 seconds. A database that comes up late is retried. A config error repeats until you fix it, so watch Sora's log after a change: the journal, or the file `[logging] output` names.
 - **Stops with SIGTERM** and gives Sora 30 seconds before SIGKILL (`TimeoutStopSec=30`). Sora needs less; see [Stopping and restarting](#stopping-and-restarting).
 - **Reloads with SIGHUP** (`ExecReload`): `systemctl reload sora`.
@@ -36,19 +44,40 @@ To add something without editing the unit, use a drop-in: `sudo systemctl edit s
 ReadWritePaths=/srv/sora
 ```
 
+> **Upgrading from a release that used `/tmp/sora`?** Older releases kept the upload spool in `/tmp/sora/uploads`. With the new unit's private `/tmp`, Sora cannot see that directory any more. Drain it, or move it to `/var/spool/sora/uploads`, **before** you install the new unit. The steps are in [OPERATIONS.md, Moving off the old /tmp/sora defaults](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#moving-off-the-old-tmpsora-defaults).
+
 ## FreeBSD
 
-`dist/sora.rc` is an rc.d script. It reads `sora_enable`, `sora_user` and `sora_group` (both `sora`), `sora_config` (default `/usr/local/etc/sora/config.toml`), `sora_logdir` (`/var/log/sora`) and `sora_spooldir` (`/var/spool/sora`), creates the two directories, and sends SIGHUP on `service sora reload`.
+`dist/sora.rc` is an rc.d script. Install it with `cp dist/sora.rc /usr/local/etc/rc.d/sora && chmod +x /usr/local/etc/rc.d/sora` and enable it with `sysrc sora_enable=YES`.
 
-The script runs Sora under `daemon(8)`, which detaches it and writes the pid file `/var/run/sora.pid`, so `service sora start`, `stop`, `status` and `reload` work as usual. Set `[logging] output` to a file in `sora_logdir`, since there is no journal to catch standard error.
+It reads these `rc.conf` variables:
+
+| Variable | Default |
+|---|---|
+| `sora_enable` | `NO` |
+| `sora_user`, `sora_group` | `sora` |
+| `sora_config` | `/usr/local/etc/sora/config.toml` |
+| `sora_logdir` | `/var/log/sora` |
+| `sora_spooldir` | `/var/spool/sora` |
+| `sora_cachedir` | `/var/cache/sora` |
+| `sora_statedir` | `/var/lib/sora` |
+
+Before each start it creates the four directories, owned by the Sora user with mode 0750. The script runs Sora under `daemon(8)`, which detaches it, writes Sora's PID to `/var/run/sora.pid`, and sends Sora's standard output and error to `/var/log/sora/sora.out`. `service sora start`, `stop`, `status` and `reload` work as usual.
+
+Set `[logging] output = "/var/log/sora/sora.log"`. Rotate both files with newsyslog, for example in `/etc/newsyslog.conf.d/sora.conf`:
+
+```
+/var/log/sora/sora.out            600  7  *  @T00  J  /var/run/sora_daemon.pid
+/var/log/sora/sora.log  sora:sora 640  7  *  @T00  J  /var/run/sora.pid
+```
 
 ## Starting, reloading, stopping
 
 ### Starting
 
-On start, Sora reads and checks the config, opens its log, connects to PostgreSQL, applies any pending database migrations, sets up S3, the cache and its background workers, and only then opens its listeners. Each listener logs a line when it is ready, such as `IMAP server listening with TLS name=imaps addr=:993`.
+On start, Sora reads and checks the config, opens its log, connects to PostgreSQL, applies any pending database migrations, sets up S3, the cache and its background workers, and only then opens its listeners. Each listener logs a line when it is ready, such as `IMAP server listening with TLS name=imaps addr=:993`. A `[[server]]` block with `enabled = false` is skipped.
 
-If Sora does not start, the reason is in an ERROR record of the `[logging]` output, such as `level=ERROR msg="Invalid configuration"` for a problem in the config file, so with logging to a file, look in that file. Only a config file that cannot be read or parsed is reported on standard error (the journal), in a line starting with `[ERROR]`. Typical causes and fixes are listed in [OPERATIONS.md, Startup](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#messages-that-stop-startup).
+If Sora does not start, the reason is in an ERROR record of the `[logging]` output, such as `level=ERROR msg="Invalid configuration"` for a problem in the config file. So with logging to a file, look in that file. Only a config file that cannot be read or parsed is reported on standard error (the journal), in a line starting with `[ERROR]`. Typical causes and fixes are listed in [OPERATIONS.md, Startup](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#messages-that-stop-startup).
 
 To check a changed config before you restart:
 
@@ -56,7 +85,7 @@ To check a changed config before you restart:
 sudo sora-admin --config /etc/sora/config.toml config validate
 ```
 
-It connects to nothing. It runs most, but not all, of the checks Sora runs at startup.
+It connects to nothing. It runs the same checks on the file that Sora runs at startup, reports every problem it finds, and prints the warnings that follow from the file. Only the warnings that depend on the host (its name, its addresses) are left for startup.
 
 ### Reloading
 
@@ -68,7 +97,14 @@ It connects to nothing. It runs most, but not all, of the checks Sora runs at st
 
 Settings that apply on reload are all in `[[server]]` blocks: mostly timeouts, session memory limits and master SASL credentials, plus `max_message_size` for LMTP, the API keys and allowed hosts of the admin API, and the JWT secret of the user API. They reach new connections and logins; open sessions keep their old settings. A server logs what it applied, for example `IMAP config reloaded name=imaps updated=[command_timeout]`.
 
-Everything else needs a restart: the listeners themselves (a new `[[server]]` block is not started, a removed one keeps running), TLS certificates, the database, S3, the cluster, pools, logging, the cache and the uploader. Sora logs `... requires restart to take effect` for each of them that changed. The complete lists are in [OPERATIONS.md, SIGHUP](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#sighup) and [Configuration Overview](Configuration-Overview).
+Everything else needs a restart: the listeners themselves (a new or re-enabled `[[server]]` block is not started, a removed or disabled one keeps running), TLS certificate files, the database, S3, the cluster, pools, logging, the cache, the uploader and the metrics server. Sora lists what changed:
+
+- `Config reload: server settings changed but require restart to take effect`, with the server name and the changed keys;
+- `Config reload: global settings changed but require restart to take effect`, with the changed global keys, such as `logging.level`.
+
+If the new file would not pass the startup checks, Sora also logs `Config reload: ... is invalid and the server will not start with this config`. Fix that before the next restart. The complete lists are in [OPERATIONS.md, SIGHUP](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#sighup).
+
+A SIGHUP while Sora is still starting (migrations can take minutes) does not stop it. Sora reopens the log at once and reloads the config once it has started.
 
 ### Stopping and restarting
 
@@ -137,7 +173,7 @@ Sora reopens its log file on SIGHUP. Rotate with logrotate and reload Sora after
 
 Keep in mind that the reload also re-reads the config file. A change you saved but did not mean to apply yet is applied at the next rotation (for the settings that apply on reload).
 
-On FreeBSD, newsyslog can do the same; it needs the pid file to send the signal.
+On FreeBSD, use newsyslog as shown in [FreeBSD](#freebsd).
 
 ## Node names
 
@@ -156,32 +192,30 @@ If the instance ID changes, the uploads queued under the old one are stranded an
 
 | What | Setting | Default | Lose it? |
 |---|---|---|---|
-| Upload spool: accepted mail not yet in S3 | `[uploader] path` | `/tmp/sora/uploads` | **No.** It is the only copy until the upload is done. |
-| Cache of message bodies | `[local_cache] path` | `/tmp/sora/cache` | Yes, Sora fetches from S3 again. |
-| Auth cache (proxies) | `[auth_cache] path` | `/tmp/sora/auth_cache.db` | Yes. It holds password hashes: keep it private. |
+| Upload spool: accepted mail not yet in S3 | `[uploader] path` | `/var/spool/sora/uploads` | **No.** It is the only copy until the upload is done. |
+| Cache of message bodies | `[local_cache] path` | `/var/cache/sora/cache` | Yes, Sora fetches from S3 again. |
+| Auth cache (proxies) | `[auth_cache] path` | `/var/cache/sora/auth_cache.db` | Yes. It holds password hashes: keep it private. |
 | Affinity cache (cluster) | `[cluster.affinity] cache_path` | off | Yes. |
 | Relay queue: outgoing redirects and vacation replies | `[relay.queue] path` | `/var/spool/sora/relay` | Its `pending/` messages would not be sent. |
 | Let's Encrypt local copy | `[tls.letsencrypt] fallback_dir` | `/var/lib/sora/certs` | Yes, it mirrors S3. |
 | Log file | `[logging] output` | none | Your choice. |
 
-With the systemd unit, a working layout is:
-
-```toml
-[uploader]
-path = "/var/spool/sora/uploads"
-
-[local_cache]
-path = "/var/cache/sora/cache"
-
-[auth_cache]          # only if you enable it
-path = "/var/cache/sora/auth_cache.db"
-```
+The defaults fit the systemd unit and the FreeBSD script. Without them, create `/var/spool/sora` and `/var/cache/sora`, writable by the Sora user, on a disk that survives reboots.
 
 Keep the spool on a durable disk, not on `tmpfs`, and on the same filesystem as the cache (Sora then moves uploaded files into the cache with a rename). If the spool disk fills up, LMTP answers `452 4.3.1` and your MTA retries later. [Mail Storage](Mail-Storage) explains the spool, the cache and the uploader.
 
 ## Upgrades
 
 In short: back up the database, install the new binaries, restart. The first Sora process to start with the new binary applies the database migrations, and logs `Database: migration complete version=N`. With several nodes, upgrade one first, then the others one at a time, draining each backend with maintenance. [Upgrades and Migrations](Upgrades-and-Migrations) covers the details: migrations that take long, nodes that wait for them, mixed versions and rolling back.
+
+## Message-body deletion
+
+Sora deletes a message body from S3 only when no message uses it any more. This is **paused by default**: `[s3] body_deletion_protocol = "paused"`. While it is paused, mail works as usual, but expunged mail and purged accounts keep their bodies in S3, storage grows, and the destructive `sora-admin` commands (`accounts delete --purge`, `accounts purge-domain`, `verify s3 --fix-orphaned`, `import rekey --delete-old-objects`) refuse.
+
+- **New installation:** set `body_deletion_protocol = "global-hash-v1"` in `[s3]` on every node and in the config `sora-admin` uses.
+- **Upgrade from an older release:** older releases locked bodies differently. Stop all old body deleters, upgrade every node and tool with deletion still paused, and only then set `"global-hash-v1"` everywhere and restart.
+
+`sora-admin verify body-deletions` lists deletions whose outcome was uncertain, which Sora keeps quarantined until you reconcile them. The numbered procedures are in [OPERATIONS.md, Message-body deletion](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#16-message-body-deletion).
 
 ## Backups
 
@@ -199,7 +233,7 @@ Also keep:
 
 The cache, the auth cache and the affinity cache need no backup.
 
-Sora deletes a body from S3 only after every message that used it has been expunged for longer than `[cleanup] grace_period` (14 days by default). A database backup younger than that therefore points only at bodies that still exist. [OPERATIONS.md, Backups](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#13-backups-and-restores) lists what a restore brings back and what it does not.
+Sora deletes a body from S3 only after every message that used it has been expunged for longer than `[cleanup] grace_period` (14 days by default). A database backup younger than that therefore points only at bodies that still exist. Purged accounts are the exception: their bodies go as soon as the purge runs. [OPERATIONS.md, Backups](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#13-backups-and-restores) lists what a restore brings back and what it does not.
 
 ## Firewall and outbound connections
 
@@ -226,7 +260,7 @@ The full table, with the config keys, is in [OPERATIONS.md, Network](https://git
 Configuration:
 
 - `sora-admin --config ... config validate` passes without warnings about unknown keys.
-- `[uploader] path` and `[local_cache] path` point at durable directories the service may write, not `/tmp`.
+- `[uploader] path` and `[local_cache] path` point at durable directories the service may write, not `/tmp`. The defaults do.
 - Every client-facing listener has `tls = true`. Passwords then travel only over TLS.
 - `auth_rate_limit` is enabled on client-facing listeners ([Authentication and Limits configuration](Config-Authentication-and-Limits)).
 - LMTP, the admin API and the metrics endpoint listen on loopback or a private address.
@@ -234,10 +268,11 @@ Configuration:
 - The host has a fully qualified name; in containers, `[uploader] instance_id` is set.
 - `[relay]` is set if users may use vacation or redirect.
 - If `[s3] encrypt = true`: the encryption key is stored safely, apart from the bucket.
+- `[s3] body_deletion_protocol` is `"global-hash-v1"` once no old release runs, so expunged mail is really deleted ([Message-body deletion](#message-body-deletion)).
 
 Service:
 
-- The systemd unit's directories exist.
+- `/var/spool/sora` exists and belongs to the `sora` user.
 - The log goes somewhere that is kept and rotated.
 - Certificate renewal is automated, with a restart for certificate files.
 

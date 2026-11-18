@@ -14,16 +14,19 @@ This page explains how searching mail works in Sora, what your users can and can
 |---|---|---|
 | Subject | The decoded Subject (first 600 bytes) | The term appears anywhere in it, ignoring case. |
 | From, To, Cc | Every From, To or Cc address and its display name | The term appears anywhere in one of them, ignoring case. |
-| Bcc, Reply-To | Every Bcc or Reply-To address | The term appears anywhere in one of them, ignoring case. |
-| Message-ID | The Message-ID | Exact match, ignoring case. `<` and `>` are optional. |
+| Bcc, Reply-To, Sender | Every address and display name of that header | The term appears anywhere in one of them, ignoring case. |
+| Message-ID | The Message-ID | A whole `<id@example.com>` matches exactly, ignoring case; any other term matches anywhere in the field. |
 | In-Reply-To, References | The stored message IDs | The term appears anywhere, ignoring case. `<` and `>` are optional. |
+| A header with an empty term (`HEADER Subject ""`) | Whether the message has that header | Matches messages that have the header, even an empty one. |
 | Any other header (`List-Id`, `X-...`) | Nothing | Never matches. |
 | Body | The body's words | All words of the term appear in the body, in any order. |
 | Text (header or body) | Body words, or Subject / From / To / Cc | Either matches. |
-| Flags, keywords, dates, sizes, UIDs | Indexed columns | Cheap and exact. |
+| Sent date (SENTON, SENTSINCE, SENTBEFORE) | The `Date:` header's day, in the header's own time zone | A message without a usable `Date:` header never matches. |
+| Flags, keywords, arrival dates, sizes, UIDs | Indexed columns | Cheap and exact. |
 
-One of these surprises users most often:
+Two of these surprise users most often:
 
+- **Very long recipient lists are cut.** Sora keeps about 1300 bytes of From, To and Cc names and addresses per message, so the addresses at the end of a huge list cannot be found.
 - **Body search matches whole words.** "report" does not find "reports" or "reporting". There is no stemming and no prefix matching. Word order does not matter: "quarterly report" finds a body with both words anywhere.
 
 The User API search (`GET /user/mailboxes/{name}/search?q=...`) works like IMAP TEXT and returns the newest 100 matches. See [User API](User-API).
@@ -39,7 +42,7 @@ flowchart LR
     E --> F[BODY and TEXT searches]
 ```
 
-1. **Extract.** When a message is delivered (LMTP, IMAP APPEND, the Admin API, or an import), Sora takes the first plain-text part. If there is none, it converts the first HTML part to text. Attachments are not indexed. Only the first 64 KB of text are kept.
+1. **Extract.** When a message is delivered (LMTP, IMAP APPEND, the Admin API, or an import), Sora takes the first plain-text part, after Sieve has run. If there is none, it converts the first HTML part to text. Attachments, attached messages and encrypted parts are not indexed, and a damaged part does not stop Sora from reading the parts after it. Only the first 64 KB of text are kept. The exact rules are in [SEARCH.md, section 3](https://github.com/migadu/sora/blob/main/docs/SEARCH.md#3-body-search).
 2. **Stage.** Sora writes that text into the table `messages_fts_v2`, in the same transaction as the message. This is cheap and never makes delivery fail: if it goes wrong, the message is delivered but is not searchable by body.
 3. **Index.** A background worker on every backend node turns staged text into a PostgreSQL `tsvector`, a list of words, and then deletes the text. It runs every 30 seconds. Several nodes share the queue safely.
 4. **Share.** A newsletter sent to a thousand of your accounts is turned into words once. The worker copies the result to the other 999 accounts.
@@ -108,7 +111,7 @@ Searches run on your read replicas if you have them, except in a session that ha
 | Limit | Default | What the client sees |
 |---|---|---|
 | Criteria too complex (more than 10 body or text terms in a group, terms over 1000 bytes, nesting deeper than 30, and others) | fixed | `NO [LIMIT] Search criteria too complex` |
-| Malformed criteria (a term with a NUL character, an empty header name) | fixed | `BAD [CLIENTBUG] Search criteria invalid` |
+| Malformed criteria (a term with a NUL character or invalid UTF-8, an empty header name) | fixed | `BAD [CLIENTBUG] Search criteria invalid` |
 | More than 100,000 matching messages in SEARCH or SORT | fixed | `NO [LIMIT] Search matches too many messages, narrow the search` |
 | More than N messages in THREAD | `limits.thread_max_messages = 50000` | `NO [LIMIT] THREAD matches more than N messages, narrow the search` |
 | A search running too long | 30 s per IMAP command, 1 min in the database | `NO [UNAVAILABLE] Service temporarily unavailable, please try again later` |
@@ -171,12 +174,9 @@ Useful log lines: `FTS Worker: generated vectors for messages batch` (the worker
 
 ## Upgrades that touch search
 
-Two schema migrations change the search tables and need preparation on a large database:
+Several schema migrations change the search tables or the header index: 000050 (the per-account body index), 000052, 000059 and 000070 (the header search index), 000060 to 000062 (sent dates) and 000073 (raw Message-ID text). On a large database most of them need an index built by hand first, and they refuse to build it themselves on more than 25,000 messages. The list, with what to do for each, is in [SEARCH.md, Upgrades that change search](https://github.com/migadu/sora/blob/main/docs/SEARCH.md#upgrades-that-change-search); the general procedure is on [Upgrades and Migrations](Upgrades-and-Migrations).
 
-- **000050** creates the per-account index table. On a database whose older search table has more than 25,000 rows, it refuses to run until you have copied the data with `scripts/fts_v2_backfill.sql`.
-- **000052** builds the header search index. Rows with very long subjects or addresses make the build fail; fix them first with `scripts/fix_oversized_header_columns.sql`.
-
-The step-by-step procedures are in [DATABASE.md, section 9](https://github.com/migadu/sora/blob/main/docs/DATABASE.md#9-migrations) and on [Upgrades and Migrations](Upgrades-and-Migrations).
+None of them rewrites old messages. Mail stored before an upgrade keeps the search behaviour it had: for example, after 000059 an older message is found by its first From, To or Cc address only, until you run the optional `scripts/backfill_extra_addresses.sql`.
 
 ## Common problems
 

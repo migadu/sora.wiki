@@ -34,7 +34,7 @@ Value formats:
 - **Sizes** are strings such as `"16kb"`, `"25mb"`, `"1gb"`, or a plain number of bytes. Units are binary (1 kb = 1024 bytes) and not case-sensitive: `"25MB"` is the same as `"25mb"`.
 - **Address lists** take CIDRs (`"10.0.0.0/24"`) or bare IPs (`"10.0.0.5"`, one host).
 
-Unknown keys are ignored with a warning at startup, so check the log for typos.
+Unknown keys, and keys set on a server type that never reads them, are ignored with a warning at startup, so check the log (or `sora-admin config validate`) for typos.
 
 ## bcrypt_cost
 
@@ -77,13 +77,13 @@ In `[[server]]` blocks of type `imap`, `pop3`, `managesieve` and their proxies:
 | `master_password` | string | empty | Password for `master_username`. Must be set if `master_username` is, or Sora refuses to start. |
 | `master_sasl_username` | string | empty | On a backend: the SASL PLAIN identity that may act as any user. On a proxy: the identity it uses to log in to backends. |
 | `master_sasl_password` | string | empty | Password for `master_sasl_username`. Must be set if `master_sasl_username` is. |
-| `master_sasl_allowed_networks` | list | `[]` (any source) | Backends only. Source addresses allowed to use master SASL, checked against the real TCP peer. An invalid entry stops startup. |
+| `master_sasl_allowed_networks` | list | `[]` (any source) | Backends only. Source addresses allowed to log in with a master secret, both master SASL and the master username form, checked against the real TCP peer. An invalid entry stops startup. |
 
 Give every backend behind a proxy the same `master_sasl_username` and `master_sasl_password` as the proxy, and set `master_sasl_allowed_networks` to the proxy addresses. The three `master_sasl_*` keys reload on SIGHUP; `master_username` and `master_password` need a restart. See [Authentication](Authentication#master-users).
 
 ## Authentication rate limiting
 
-The `auth_rate_limit` table of a `[[server]]` block of type `imap`, `pop3`, `managesieve`, `imap_proxy`, `pop3_proxy`, `managesieve_proxy` or `http_user_api`. Off by default.
+The `auth_rate_limit` table of a `[[server]]` block of type `imap`, `pop3`, `managesieve`, `imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `http_user_api` or `user_api_proxy`. Off by default. Behind a `user_api_proxy`, turn it on on the proxy only.
 
 ```toml
 [server.auth_rate_limit]
@@ -106,11 +106,11 @@ With `enabled = true`, a key you leave out or set to `0` gets its default. You c
 | `initial_delay` | duration | `"1s"` | The first delay. |
 | `delay_multiplier` | float | `2.0` | Each further failure multiplies the delay by this. |
 | `max_delay` | duration | `"30s"` | The longest delay. |
-| `exempt_networks` | list | not set | Addresses never counted, delayed or blocked. Not set: `[servers] trusted_networks` (for `http_user_api`: nobody). `[]`: nobody. |
+| `exempt_networks` | list | not set | Addresses never counted, delayed or blocked. Not set: `[servers] trusted_networks` (for `http_user_api`: nobody). `[]`: nobody. An entry that is not an IP or CIDR stops startup. |
 
 When to change them: lower `max_attempts_per_ip` if you see slow, many-account guessing from single addresses; raise it if many users share one address (a university, a mobile carrier) and get blocked together. Raise `max_attempts_per_ip_username` if users with many devices and an old password lock themselves out. Keep `exempt_networks` to hosts you run.
 
-The limiter keeps its counts in memory, per listener. The table is read at startup; a reload does not change it.
+The limiter keeps its counts in memory, per listener. In cluster mode the IMAP, POP3 and ManageSieve proxies also share IP blocks and counts across nodes (`[cluster.rate_limit_sync]`, see [Cluster configuration](Config-Cluster#clusterrate_limit_sync)). The table is read at startup; a reload does not change it.
 
 ### Advanced
 
@@ -136,7 +136,7 @@ Each backend and proxy listener caches recent logins in memory to spare the data
 | `cleanup_interval` | duration | `"5m"` | How often expired entries are removed. |
 | `positive_revalidation_window` | duration | `"30s"` | On a backend, a cached success answers a login only while it is younger than this and only for the same password. |
 
-On a backend, a cached failure never refuses a login. The proxies use the same keys with other rules and defaults; see [Proxies and Pools configuration](Config-Proxies-and-Pools). The persistent SQLite cache of the proxies, `[auth_cache]`, is there too.
+On a backend, a cached failure never refuses a login, and a different password drops the cached success and asks the database. No cache answers a login until the node has read the credential change feed, and a password or account change drops the account's entries on every node within about 5 seconds ([Authentication](Authentication#password-changes-and-caches)). The User API has no login cache and ignores a `lookup_cache` table, with a warning. The proxies use the same keys with other rules and defaults; see [Proxies and Pools configuration](Config-Proxies-and-Pools). The persistent SQLite cache of the proxies, `[auth_cache]`, is there too.
 
 ## Connection limits
 
@@ -145,8 +145,8 @@ In each `[[server]]` block:
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `max_connections` | integer | `0` (no limit); `lmtp`: `1000` | Open connections on this listener. On `lmtp`, `0` or less gives 1000. |
-| `max_connections_per_ip` | integer | `0` (no limit) | Open connections from one client address. Not applied to trusted networks or to listeners with `proxy_protocol = true`. |
-| `max_connections_per_user` | integer | `0` (no limit) | Logged-in sessions of one account. On proxies: across the cluster, and only with `[cluster]` enabled. On `imap`, `pop3` and `managesieve` backends: per listener. `lmtp_proxy` ignores it, with a warning. |
+| `max_connections_per_ip` | integer | `0` (no limit) | Open connections from one client address. Not applied to trusted networks. With `proxy_protocol = true`, the client the PROXY header names is counted. On the IMAP, POP3 and ManageSieve proxies with `[cluster]`: counted across the cluster. |
+| `max_connections_per_user` | integer | `0` (no limit) | Logged-in sessions of one account. On proxies: across the cluster, and only with `[cluster]` enabled (without it, Sora warns and does not apply it). On `imap`, `pop3` and `managesieve` backends: per listener. `lmtp_proxy` ignores it, with a warning. |
 | `max_connections_per_user_per_ip` | integer | `0` (no limit) | Logged-in sessions of one account from one address. Same scopes as above. On an `imap` backend behind proxies, the address is the client's real address, as the proxy forwards it. |
 
 Connections over `max_connections` or `max_connections_per_ip` are closed before any greeting. When to set them: on every listener that faces the internet. Size `max_connections_per_ip` for your largest shared address (an office or a carrier gateway), and set per-user limits on the proxies.
@@ -186,7 +186,7 @@ The `limits` table of a `[[server]]` block:
 
 | Key | Type | Default | Applies to | Meaning |
 |---|---|---|---|---|
-| `session_memory_limit` | size | `"100mb"` | `imap`, `pop3` | Message data one session may hold. `"0"` for no limit. Reloads on SIGHUP. |
+| `session_memory_limit` | size | `"100mb"` | `imap`, `pop3` | Message data one session may hold. `"0"` for no limit. Keep it above the LMTP `max_message_size` (Sora warns otherwise). Reloads on SIGHUP. |
 | `max_auth_errors` | integer | `2` | `imap_proxy`, `pop3_proxy`, `managesieve_proxy` | Protocol errors before login (unknown commands, logins refused without TLS) before the proxy closes the connection. Wrong passwords do not count. `0` or less gives 2. Reloads on SIGHUP. |
 | `search_rate_limit_per_min` | integer | `60` | `imap` | Expensive searches per window and account. `0` turns it off. |
 | `search_rate_limit_window` | duration | `"1m"` | `imap` | The window. |
@@ -204,7 +204,7 @@ Plain keys of the `[[server]]` block:
 | Key | Type | Default | Applies to | Meaning |
 |---|---|---|---|---|
 | `append_limit` | size | `"25mb"` | `imap` | Largest message a client may `APPEND`. `"0"` also gives 25 MiB. Advertised as `APPENDLIMIT`. |
-| `max_message_size` | size | `"50mb"` | `lmtp`, `lmtp_proxy` | Largest message delivered. `"0"` also gives 50 MiB. The LMTP proxy only advertises it; the backend enforces it. Reloads on SIGHUP. |
+| `max_message_size` | size | `"50mb"` | `lmtp`, `lmtp_proxy` | Largest message delivered. `"0"` also gives 50 MiB. The LMTP proxy advertises it as `SIZE` and refuses a `MAIL` that declares more; the backend enforces its own limit on the data. Reloads on SIGHUP on the backend. |
 | `max_script_size` | size | `"16kb"` | `managesieve` | Largest Sieve script. |
 
 ## PROXY protocol

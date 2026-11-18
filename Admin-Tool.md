@@ -8,16 +8,19 @@
 sora-admin --config /etc/sora/config.toml <command> <subcommand> [flags]
 ```
 
-Flags of a subcommand go after the subcommand. `sora-admin <command> --help` lists the subcommands, and `sora-admin <command> <subcommand> --help` the flags. Even the help needs a config file that loads.
+Flags of a subcommand go after the subcommand. `sora-admin <command> --help` lists the subcommands, and `sora-admin <command> <subcommand> --help` the flags. Even the help needs a config file that loads (except `help`, `version` and `config --help`). Settings the file leaves out take the server's defaults.
 
 Commands reach different things, and that decides where you run them:
 
 | Commands | Need |
 |---|---|
-| accounts, credentials, mailbox, messages, acl, sieve, backends, health, migrate | PostgreSQL (`[database]`) |
+| accounts, credentials, mailbox, messages, acl, sieve, backends, health, migrate, cache metrics | PostgreSQL (`[database]`) |
 | account purge, import, export, verify, uploader resolve | PostgreSQL and S3 (`[s3]`) |
 | connections, stats, auth-cache, affinity-cache, affinity, `health status --backends` | A running Admin API, set in `[admin_cli]` |
 | relay, cache stats and purge, uploader resolve, tls cache | Files on the host you run them on |
+| tls | The Let's Encrypt bucket in `[tls.letsencrypt.s3]` |
+
+Commands that delete message bodies from S3 (`accounts delete --purge`, `accounts purge-domain`, `verify s3 --fix-orphaned`, `import rekey --delete-old-objects`, `verify body-deletions --reconcile`) run only when the config file sets `[s3] body_deletion_protocol = "global-hash-v1"`. Set it only after the upgrade steps in [Running in Production](Running-in-Production) and [OPERATIONS.md](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#16-message-body-deletion). Dry runs work either way.
 
 For the Admin API commands, add this to the config file you use with `sora-admin`:
 
@@ -46,7 +49,7 @@ sora-admin --config config.toml accounts create --email anna@example.com \
   --password-hash '{BLF-CRYPT}$2y$10$...'
 ```
 
-Sora can check `{BLF-CRYPT}` and bare `$2a$`/`$2b$`/`$2y$` bcrypt hashes, and `{SSHA512}` and `{SHA512}` hashes (also with `.b64` or `.HEX`). The tool does not check the hash you give it: a hash in another scheme is stored and then every login fails. Single quotes keep the shell away from the `$` signs. [Authentication](Authentication) explains how logins are checked.
+Sora can check `{BLF-CRYPT}`, `{CRYPT}` with bcrypt data, bare `$2a$`/`$2b$`/`$2y$` bcrypt hashes, and `{SSHA512}` and `{SHA512}` hashes (also with `.b64` or `.HEX`). The tool checks the hash before it stores it: a hash in another scheme, or a malformed one, is refused and the account is not created. Single quotes keep the shell away from the `$` signs. bcrypt uses at most 72 bytes of a password, so a longer password is refused. [Authentication](Authentication) explains how logins are checked.
 
 To create an account with several addresses at once, pass a JSON list. Exactly one entry has `"is_primary": true`:
 
@@ -123,7 +126,7 @@ After the grace period the cleaner removes the data, and restore can no longer b
 sora-admin --config config.toml accounts delete --email anna@example.com --confirm --purge
 ```
 
-This deletes the account's mailboxes, messages, S3 objects, search index and addresses right away. It cannot be undone. It needs `[s3]` in the config file. If it is interrupted, run it again, or let a server's purge worker finish it; the account stays out of service in the meantime.
+This deletes the account's mailboxes, messages, S3 objects, search index and addresses right away. It cannot be undone. It needs `[s3]` in the config file, with `body_deletion_protocol = "global-hash-v1"`. If it is interrupted, run it again, or let a server's purge worker finish it; the account stays out of service in the meantime.
 
 Both kinds of delete end the account's open sessions and drop its cached logins on every node.
 
@@ -146,7 +149,7 @@ sora-admin --config config.toml mailbox rename --email anna@example.com --old-na
 sora-admin --config config.toml mailbox delete --email anna@example.com --mailbox "Archive/2026" --confirm
 ```
 
-Folder names use `/` for hierarchy, and missing parents are created. A folder that still has subfolders cannot be deleted; delete the subfolders first. A deleted folder disappears at once, and the cleaner removes its messages after the grace period. With `--purge`, the messages are expunged right away instead; they can then still be restored with `messages restore` until the grace period ends.
+Folder names use `/` for hierarchy, and missing parents are created. `INBOX` cannot be renamed or deleted here. A folder that still has subfolders cannot be deleted; delete the subfolders first. A deleted folder disappears at once, and the cleaner removes its messages after the grace period. With `--purge`, the messages are expunged right away instead; they can then still be restored with `messages restore` until the grace period ends.
 
 ### Fix subscriptions
 
@@ -165,7 +168,20 @@ sora-admin --config config.toml mailbox fix-utf7 --dry-run
 sora-admin --config config.toml mailbox fix-utf7
 ```
 
-Without `--email` it checks every account. The dry run prints `WOULD RENAME` lines.
+Without `--email` it checks every account. The dry run prints `WOULD RENAME` lines, and `WOULD FAIL` for a rename that would be refused (for example because the decoded name is taken).
+
+### Repair folder and message data
+
+These commands look for data that older builds left wrong. Each is a dry run unless you add `--apply`, and each can run while the servers serve mail:
+
+```sh
+sora-admin --config config.toml mailbox repair-hierarchy             # folders shown in the wrong place
+sora-admin --config config.toml mailbox repair-unseen                # unread counts that are too high
+sora-admin --config config.toml messages repair-references           # messages missing stored References
+sora-admin --config config.toml mailbox repair-hierarchy --email anna@example.com --apply
+```
+
+`repair-hierarchy` moves a folder under the parent its name names, creating a missing parent; a case only the user can decide is listed as `MANUAL` and left for `mailbox rename`. `repair-unseen` and `repair-references` print an id to resume from with `--start-after` if they are interrupted. Details are in [ADMIN_CLI.md](https://github.com/migadu/sora/blob/main/docs/ADMIN_CLI.md#6-mailbox).
 
 ### Restore deleted messages
 
@@ -246,7 +262,7 @@ sora-admin --config config.toml affinity get --user anna@example.com --protocol 
 sora-admin --config config.toml affinity delete --user anna@example.com --protocol imap
 ```
 
-These commands call the Admin API set in `[admin_cli]`. See [Proxy and Routing](Proxy-and-Routing).
+`affinity list` shows the pins the Admin API's node holds, optionally only one `--protocol` or `--backend`. These commands call the Admin API set in `[admin_cli]`. See [Proxy and Routing](Proxy-and-Routing).
 
 ## Backends and health
 
@@ -287,7 +303,7 @@ When a message cannot be fetched, check its body in S3 by content hash and the a
 sora-admin --config config.toml verify hash --email anna@example.com --hash 31feeacf2ac9...402b --details
 ```
 
-It checks that the object exists, downloads and decrypts it, and compares its BLAKE3 hash. `--details` lists the messages that use it. `--skip-db` works without a database, and `--download PATH` saves the raw object for a closer look.
+It checks that the object exists, downloads and decrypts it, and compares its BLAKE3 hash. `--details` lists the messages that use it. `--skip-db` works without a database, `--download PATH` saves the raw object for a closer look, and `--download-decrypted PATH` saves the readable message.
 
 ### Compare an account with S3
 
@@ -295,7 +311,28 @@ It checks that the object exists, downloads and decrypts it, and compares its BL
 sora-admin --config config.toml verify s3 --email anna@example.com --show-missing
 ```
 
-This lists messages whose object is missing and objects that no message uses. `--fix-orphaned` deletes those objects; it leaves alone the objects of deleted messages, which can still be restored.
+This lists messages whose object is missing and objects that no message uses. `--deep` also downloads every body and checks it. `--fix-orphaned` deletes the unused objects; it leaves alone the objects of deleted messages, which can still be restored. The command exits `0` even when it finds problems, so read the summary.
+
+### Mail imported by an older sora-admin
+
+Older versions of `import maildir` stored bodies under their SHA-256 digest instead of BLAKE3. `verify s3 --deep` and `verify hash` point these out. Move them with:
+
+```sh
+sora-admin --config config.toml import rekey --email anna@example.com --dry-run
+sora-admin --config config.toml import rekey --email anna@example.com
+```
+
+See [IMPORT_EXPORT.md](https://github.com/migadu/sora/blob/main/docs/IMPORT_EXPORT.md#14-import-rekey).
+
+### Body deletions that did not finish
+
+If Sora lost track of an S3 delete (for example the database connection dropped mid-way), it keeps a deletion intent and will not store that body again until you look at it:
+
+```sh
+sora-admin --config config.toml verify body-deletions
+```
+
+The listing changes nothing. Clearing an intent with `--reconcile` needs the hash and operation id from the listing and your confirmation (`--storage-drained`) that the old requests can no longer arrive; follow [OPERATIONS.md](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#16-message-body-deletion).
 
 ### Stuck uploads
 
@@ -304,7 +341,7 @@ sora-admin --config config.toml uploader status
 sora-admin --config config.toml uploader resolve --dry-run
 ```
 
-`status` shows the upload queue and the uploads that ran out of attempts. `resolve` repairs those whose object is in S3, retries those whose file is still in this host's spool, and deletes the rows of messages whose body is lost. Run it on the backend that owns the uploads, with its config file, and always read the dry run first. [Mail Storage](Mail-Storage) explains the upload path.
+`status` shows the upload queue and the uploads that ran out of attempts. `resolve` repairs those whose object is in S3, retries those whose file is still in this host's spool, and deletes the rows of messages whose body is lost. It skips what it cannot prove lost, such as an upload owned by another host or a spool it cannot read. Run it on the backend that owns the uploads, with its config file, and always read the dry run first. [Mail Storage](Mail-Storage) explains the upload path.
 
 ### The local cache
 
@@ -314,7 +351,7 @@ sora-admin --config config.toml cache metrics
 sora-admin --config config.toml cache purge --confirm
 ```
 
-`stats` and `purge` act on `[local_cache] path` on the host where you run them. A purge is safe: bodies are fetched from S3 again.
+`stats` and `purge` act on `[local_cache] path` on the host where you run them and need no database. A purge is safe: bodies are fetched from S3 again.
 
 ## Queues and certificates
 
@@ -338,7 +375,7 @@ sora-admin --config config.toml tls cache
 sora-admin --config config.toml tls clean --dry-run
 ```
 
-`tls cache` copies the certificates from S3 to this node's local directory, for example on a new node. To delete a domain's certificates, use `tls delete --domain`; to delete one key, use `tls delete --key` with the full key from `tls list --details`. See [Let's Encrypt setup](Setup-Lets-Encrypt).
+`tls cache` copies the certificates from S3 to this node's local directory, for example on a new node. To delete a domain's certificates, use `tls delete --domain`; to delete one key, use `tls delete --key` with the full key from `tls list --details`. A delete leaves a deletion barrier in S3 so no node can put the certificate back; servers drop their copies at their next sync but keep serving one they hold in memory until they restart. `tls clean` removes expired certificates. Upgrade every server and `sora-admin` before you use `delete` or `clean`. See [Let's Encrypt setup](Setup-Lets-Encrypt) and [ADMIN_CLI.md](https://github.com/migadu/sora/blob/main/docs/ADMIN_CLI.md#21-tls).
 
 ## Config and database
 
@@ -349,7 +386,7 @@ sora-admin --config config.toml config validate
 sora-admin --config config.toml config dump --format json
 ```
 
-`validate` exits `1` on errors. `dump` prints the configuration with defaults applied and secrets masked. See [Configuration Overview](Configuration-Overview).
+`validate` runs the checks the server makes before it starts, reports every problem as `[FAIL]` and every start-up warning as `[WARN]`, and exits `1` on errors. It connects to nothing, so it does not prove that the database or S3 can be reached. `dump` prints the configuration with defaults applied and secrets masked. See [Configuration Overview](Configuration-Overview).
 
 ### Database migrations
 
@@ -358,7 +395,7 @@ sora-admin --config config.toml migrate version
 sora-admin --config config.toml migrate up
 ```
 
-`version` is safe while servers run. Stop the servers before `up`, `down` or `force`. `down` drops schema objects and their data, without asking. See [Upgrades and Migrations](Upgrades-and-Migrations).
+`version` is safe while servers run. Stop the servers before `up`, `down` or `force`. `down` drops schema objects and their data, without asking; it never reverts the first migration and refuses a dirty database. See [Upgrades and Migrations](Upgrades-and-Migrations).
 
 ## Moving mail in and out
 
@@ -378,5 +415,6 @@ The step-by-step migration is in [Migrate from Dovecot](Setup-Migrate-from-Dovec
 | `ERROR: --config flag is required` | No `--config`, or written as `-config`. | Use `--config PATH`, with two dashes. |
 | `admin_cli.addr not configured in config.toml` | An Admin API command without `[admin_cli]`. | Add `[admin_cli] addr` and `api_key`. |
 | `Connection tracking not available (requires cluster mode)` | The Admin API node does not track connections. | Point `[admin_cli] addr` at an Admin API on a node with IMAP, POP3 or ManageSieve servers, or with proxies in a cluster. |
-| Logins fail after `accounts create --password-hash` | The hash is in a scheme Sora cannot verify. | Reset the password with `accounts update --password`. |
+| `password hash cannot be verified` | The `--password-hash` is in a scheme Sora cannot check, or is malformed. | Use a supported scheme, or set a password with `--password`. |
+| `S3 message-body deletion is paused` | A purge or delete command, and `[s3] body_deletion_protocol` is not `"global-hash-v1"`. | Finish the upgrade steps in [OPERATIONS.md](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md#16-message-body-deletion), then set it. |
 | `cannot change the primary identity to a different domain` | The account has mail stored under the current domain. | Keep the primary in the same domain. |

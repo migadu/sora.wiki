@@ -55,8 +55,7 @@ On FreeBSD, newsyslog does the same job: make it send `SIGHUP` to Sora after rot
 ### Advice
 
 - Use `info` in production. `debug` is verbose and can include message details.
-- `level` is not reloaded: changing it needs a restart. Sora logs `Config reload: logging.level changed but requires restart to take effect` when you try.
-- `output` and `format` are not reloaded either; Sora reports a change to them the same way.
+- `level`, `output` and `format` are not reloaded: changing them needs a restart. On a reload Sora logs `Config reload: global settings changed but require restart to take effect` and lists, for example, `logging.level` in `fields`.
 
 ## Metrics server
 
@@ -75,7 +74,7 @@ api_key = "a-long-random-token"
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `addr` | string | required | Listen address. Use a private address, not `":9090"`. |
-| `path` | string | — | The URL path, such as `"/metrics"`. Only this exact path serves metrics. |
+| `path` | string | `"/metrics"` | The URL path. Only this exact path serves metrics. It must begin with `/`. |
 | `allowed_hosts` | list | empty (anyone) | IP addresses or CIDR blocks allowed to scrape. Others get `403 forbidden`. |
 | `api_key` | string | none | When set, a scrape must send `Authorization: Bearer <key>`. Without it or with a wrong key: `401 unauthorized`, with `WWW-Authenticate: Bearer realm="metrics"` (plus `error="invalid_token"` for a wrong key). |
 | `enable_domain_metrics` | bool | `true` | Count logins, commands, bytes and messages per mail domain. |
@@ -140,7 +139,7 @@ These settings are global for the node. If you configure several `metrics` block
 ### Advice
 
 - One `metrics` block per node is enough.
-- Changes to this block need a restart: `SIGHUP` does not touch the metrics server.
+- Changes to this block need a restart: `SIGHUP` does not touch the metrics server, and a reload lists each change as needing a restart.
 - The list of metrics and what each means is in [docs/METRICS.md](https://github.com/migadu/sora/blob/main/docs/METRICS.md). The ones to alert on are on [Monitoring](Monitoring).
 
 ## Admin tool
@@ -177,7 +176,7 @@ shard_count = 0
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `shard_count` | integer | `0` | `0`: one shard per logical CPU. `-1`: half the logical CPUs, at least one. A positive number: that many shards. A value below `-1` stops startup with `invalid shard count`. |
+| `shard_count` | integer | `0` | `0`: one shard per logical CPU. `-1`: half the logical CPUs, at least one. A positive number: that many shards. A value below `-1` is refused at startup (`shard_count must be >= -1`) and by `sora-admin config validate`. |
 
 At startup Sora logs `Timeout scheduler initialized` with the mode. The default suits almost every node. If you change it, watch `sora_timeout_scheduler_check_duration_seconds`: a check pass should stay well under 100 milliseconds.
 

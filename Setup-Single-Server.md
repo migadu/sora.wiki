@@ -23,7 +23,7 @@ There is no proxy and no cluster: one node needs neither. When you outgrow one h
 - **An S3 bucket** and an access key that can read, write and delete in it. Sora does not create the bucket.
 - **A TLS certificate** for `mail.example.com`, as a full-chain PEM file and a key file. You can get one with certbot, or let Sora get it itself from Let's Encrypt ([Let's Encrypt setup](Setup-Lets-Encrypt)).
 - **An MTA** that receives mail from the internet, such as Postfix. [Postfix Delivery setup](Setup-Postfix-Delivery) connects it to Sora.
-- **Go 1.25.0 or later**, **git** and **make**, to build Sora (on this host or on another machine of the same architecture).
+- **Go 1.26.0 or later**, **git** and **make**, to build Sora (on this host or on another machine of the same architecture).
 - **Open ports** 143, 993, 995 and 4190 (and 25 for your MTA) in the firewall. Ports 24, 8080 and 9090 stay on `127.0.0.1`.
 
 The examples use `example.com`. Replace every secret shown in angle brackets.
@@ -142,6 +142,7 @@ key_file = "/etc/sora/tls/privkey.pem"
 [relay]
 type = "smtp"
 smtp_host = "127.0.0.1:25"
+smtp_tls = false      # plain SMTP to the local Postfix; the default is implicit TLS
 smtp_helo_host = "mail.example.com"
 
 # What sora-admin uses to reach the admin API below.
@@ -217,8 +218,8 @@ How the pieces fit:
 - **`[tls]`** loads one certificate for every listener that says `tls = true`. A listener with `tls = true` and `tls_use_starttls = true` starts in plain text and offers STARTTLS; one with `tls = true` alone speaks TLS from the first byte. On a listener with TLS, Sora accepts passwords only once the connection is encrypted. [TLS configuration](Config-TLS) has the details.
 - **`[server.auth_rate_limit]`** belongs to the `[[server]]` block above it. `enabled = true` turns on login rate limiting with its default limits; it is off unless you enable it. See [Authentication and Limits configuration](Config-Authentication-and-Limits).
 - **LMTP** has no TLS and no passwords. It accepts connections from `127.0.0.1` and private networks as long as `[servers] trusted_networks` is empty. If you ever set `trusted_networks`, include `127.0.0.1/32`, or local delivery stops. See [Postfix Delivery setup](Setup-Postfix-Delivery).
-- **`[uploader] path` and `[local_cache] path`** point into the directories from step 2. Do not leave them out: their defaults are under `/tmp`, which many systems clear at boot, and the spool holds mail that is not in S3 yet.
-- **`[relay]`** lets Sieve `redirect` and vacation replies leave the host. Postfix accepts them from `127.0.0.1` by default. Without `[relay]`, Sora cannot send either. See [Relay and Spam Training](Relay-and-Spam-Training).
+- **`[uploader] path` and `[local_cache] path`** point into the directories from step 2 (these are also their defaults). The spool holds mail that is not in S3 yet, so it must be on storage that survives a reboot.
+- **`[relay]`** lets Sieve `redirect` and vacation replies leave the host. Postfix accepts them from `127.0.0.1` by default. `smtp_tls = false` is needed here because the relay connection uses implicit TLS unless you say otherwise; Sora does not warn about plaintext to a loopback address. Without `[relay]`, Sora cannot send either. See [Relay and Spam Training](Relay-and-Spam-Training).
 - **The metrics and admin API listeners** are on `127.0.0.1` only. The admin API refuses to start with a key shorter than 16 characters, and Sora with it. `[admin_cli]` is read only by `sora-admin`.
 - The command and session timeouts, connection limits, message size limits and the cleaner keep their defaults. [Configuration Overview](Configuration-Overview) explains every section.
 
@@ -237,7 +238,7 @@ sudo chmod 0640 /etc/sora/config.toml
 sudo sora-admin --config /etc/sora/config.toml config validate
 ```
 
-It connects to nothing. It should end with `[OK] Configuration is valid!` and the list of the seven listeners. Fix any warning about unknown keys: those settings are ignored.
+It runs the same checks as startup but connects to nothing. It should end with `[OK] Configuration is valid!` and the list of the seven listeners. Fix any warning about unknown keys: those settings are ignored.
 
 ### 7. Install the systemd unit
 
@@ -318,7 +319,7 @@ with smtplib.LMTP("127.0.0.1", 24) as lmtp:
 EOF
 ```
 
-It prints `{}` and Sora logs `message delivered` with `mailbox=INBOX`. Read it back over IMAP with TLS:
+It prints `{}` and Sora logs `message delivered` with `mailboxes=[INBOX]`. Read it back over IMAP with TLS:
 
 ```sh
 curl --user 'alice@example.com:<alice-password>' 'imaps://mail.example.com/INBOX/;MAILINDEX=1'
@@ -356,7 +357,6 @@ Finally, set up a mail client for `alice@example.com` with IMAP on port 993 (SSL
 | `sora-admin connections list` says `admin_cli.addr not configured` | `[admin_cli]` is missing from the file you passed. | Add `[admin_cli]`. |
 | `sora-admin` says `Failed to load configuration file ... permission denied` | Your user cannot read the config file. | Run the command with `sudo`. |
 | Vacation replies and redirects are never sent | No `[relay]` section, or Postfix refuses the relay. | Add `[relay]`; `sudo sora-admin --config /etc/sora/config.toml relay stats` shows the queue. |
-| Mail lost after a reboot, uploads failing | `[uploader] path` was left at its default under `/tmp`, which the reboot cleared. | Set it as in step 5 before taking mail. |
 
 ## Next steps
 

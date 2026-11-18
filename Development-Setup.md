@@ -12,7 +12,7 @@ This page gets a contributor from a fresh clone to a running development server:
 
 You need:
 
-- **Go 1.25 or newer.** `go.mod` says `go 1.25.0`. Check with `go version`.
+- **Go 1.26 or newer.** `go.mod` says `go 1.26.0`. Check with `go version`.
 - **git**.
 - **PostgreSQL 14 or newer**, with the `pg_trgm` and `btree_gin` extensions available. Both ship with PostgreSQL's contrib package. The migrations create them.
 - **An S3-compatible object store** for your dev server, such as MinIO or Garage. The tests do not need one.
@@ -60,7 +60,7 @@ createdb -h localhost -U postgres sora_test_db
 
 `sora_dev` is for your dev server. `sora_test_db` is the one the tests use. You do not create any tables: Sora runs its migrations when it starts, and the tests migrate their database when they connect.
 
-Some tests create more databases for themselves (`sora_test_db_migrations`, `sora_test_db_uploader`, `sora_test_db_admin`). That is why the role needs permission to create databases.
+Many tests create more databases for themselves, for example `sora_test_db_migrations`, `sora_test_db_uploader` and `sora_test_db_admin`. They connect to the `postgres` database to create them. That is why the role needs permission to create databases.
 
 ### 4. Start S3 and create a bucket
 
@@ -96,6 +96,12 @@ access_key = "minioadmin"
 secret_key = "minioadmin"
 bucket = "sora-dev"
 
+[uploader]
+path = "/tmp/sora-dev/uploads"
+
+[local_cache]
+path = "/tmp/sora-dev/cache"
+
 [[server]]
 type = "imap"
 name = "imap-dev"
@@ -123,7 +129,7 @@ A few things this config relies on:
 
 - Without TLS on a listener, Sora allows plaintext logins on it. That is fine on `127.0.0.1`. On a public address Sora logs a warning.
 - LMTP accepts deliveries from `127.0.0.1` without any setting.
-- Staged uploads go to `/tmp/sora/uploads` and the body cache to `/tmp/sora/cache`, the defaults. Set `[uploader] path` and `[local_cache] path` to move them.
+- Staged uploads go to `[uploader] path` and the body cache to `[local_cache] path`. The defaults are `/var/spool/sora/uploads` and `/var/cache/sora/cache`, which a normal user usually cannot create, so the config above puts both under `/tmp`. A staged upload is the only copy of a message until it reaches S3, so use `/tmp` only on a development machine.
 
 Check the file before you start anything:
 
@@ -131,7 +137,7 @@ Check the file before you start anything:
 ./sora-admin --config config.toml config validate
 ```
 
-It prints `[OK] Configuration is valid!` and the four listeners. This check reads only the file; it does not connect to the database.
+It prints `[OK] Configuration is valid!` and the four listeners. It runs the same checks as the server's start, for example that the servers you configured have a database and an S3 bucket, but it reads only the file: it does not connect to anything.
 
 For more settings, start from `config.toml.example` and read [Configuration Overview](Configuration-Overview).
 
@@ -227,11 +233,14 @@ go build ./...
 | `role "postgres" does not exist` | Your PostgreSQL's superuser has another name, often your login name. | `createuser -h localhost -s postgres` |
 | `password authentication failed for user "postgres"` | `pg_hba.conf` asks for a password. | Use `trust` for `127.0.0.1/32` and `::1/128` on your dev machine, then reload PostgreSQL. |
 | `database "sora_dev" does not exist` | Step 3 was skipped. | `createdb -h localhost -U postgres sora_dev` |
-| The server stops with `database is required for configured servers but not configured in [database.write] or [database.read]` | There is no `[database.write]` section. | Add one, as in step 5. |
-| The server stops with `missing required S3 credentials for mail services (IMAP, LMTP, POP3)` | `[s3] access_key`, `secret_key` or `bucket` is empty. | Fill in the `[s3]` section. |
-| The server stops with `S3 endpoint not specified` | `[s3] endpoint` is empty. | Set it, for example `localhost:9000`. |
+| The server stops with `server "imap-dev" (imap) needs the database, but it is not configured in [database.write] or [database.read]` | There is no `[database.write]` section. | Add one, as in step 5. |
+| The server stops with `bucket is required for mail services (IMAP, LMTP, POP3) and for the User API to serve message bodies` | `[s3] bucket` is empty. | Fill in the `[s3]` section. |
+| The server stops with `endpoint is required for mail services ...` | `[s3] endpoint` is empty. | Set it, for example `localhost:9000`. |
+| `access_key and secret_key must be set together` | Only one of the two is set. | Set both. Leave both empty only if the AWS default credential chain (environment, `~/.aws`) supplies them. |
+| `no S3 credentials: set access_key and secret_key, or provide them through the AWS default credential chain` | Both keys are empty and the AWS chain has none. | Set `access_key` and `secret_key`. |
+| The server cannot create `/var/spool/sora/uploads` or `/var/cache/sora/cache` | The default paths need root. | Set `[uploader] path` and `[local_cache] path`, as in step 5. |
 | Logins work, but APPEND or delivery fail and the log shows upload errors | The bucket does not exist, or `disable_tls` does not match your S3 server. | Create the bucket. Use `disable_tls = true` for a plain `http` endpoint. |
-| `server name is required` or `server address is required` | A `[[server]]` block lacks `name` or `addr`. | Add it. `config validate` reports this before you start. |
+| `server name is required` or `server address is required` | A `[[server]]` block lacks `name` or `addr`. | Add it, or set `enabled = false` to keep a block without starting it. `config validate` reports this before you start. |
 | `sora-admin` fails on a fresh database with a missing table | `sora-admin` does not migrate. | Start `sora` once, or run `./sora-admin --config config.toml migrate up`. |
 | `database is in a dirty migration state (version N). Manual intervention required` | A migration failed half-way, often while you edit a new one. | On a dev database, drop and recreate it (see above). Otherwise see [Upgrades and Migrations](Upgrades-and-Migrations). |
 | `failed to run migrations: no migration found for version N` | The database was migrated by a branch with a migration your branch does not have. | Recreate the dev database, or use a separate database per branch. |

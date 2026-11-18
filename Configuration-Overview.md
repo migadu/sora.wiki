@@ -46,12 +46,6 @@ access_key = "AKIAEXAMPLE"
 secret_key = "change-me-too"
 bucket = "sora-mail"
 
-[local_cache]
-path = "/var/cache/sora"
-
-[uploader]
-path = "/var/spool/sora/uploads"
-
 [[server]]
 type = "imap"
 name = "imap"
@@ -66,7 +60,7 @@ addr = "127.0.0.1:24"
 Notes on this file:
 
 - **No `[database.read]`.** Without it, reads go to the write database. Add it when you have read replicas: see [Database configuration](Config-Database).
-- **Set the two paths.** `[uploader] path` holds new message bodies until they reach S3, and is their only copy until then. The defaults are under `/tmp/sora`, which many systems clear on reboot. The shipped systemd unit lets Sora write only to `/var/spool/sora`, `/var/cache/sora`, `/var/lib/sora` and `/var/log/sora`, which is why this file uses the first two. See [Storage configuration](Config-Storage).
+- **The two local paths keep their defaults.** `[uploader] path` (default `/var/spool/sora/uploads`) holds new message bodies until they reach S3, and is their only copy until then. `[local_cache] path` (default `/var/cache/sora/cache`) holds a cache of bodies. Both defaults survive a reboot and are inside the directories the shipped systemd unit lets Sora write to (`/var/spool/sora`, `/var/cache/sora`, `/var/lib/sora`, `/var/log/sora`). Create them before the first start, or set other paths. See [Storage configuration](Config-Storage).
 - **No TLS here.** Without `tls = true`, the IMAP listener accepts passwords in plain text. That is fine on a private network behind a Sora proxy, but not on the internet. Sora warns at startup when a plaintext listener is on a public address. See [TLS configuration](Config-TLS).
 - **Everything else has defaults.** Message size limits, timeouts, cache size and so on. See the topic pages.
 
@@ -93,7 +87,7 @@ Each listener is one `[[server]]` block. Every block needs these three keys:
 | `name` | A name, unique in the file. Logs and metrics use it. |
 | `addr` | Listen address, such as `":993"` or `"10.0.0.5:143"`. |
 
-A block without one of the three stops startup.
+A block without one of the three stops startup. To keep a block in the file without starting it, add `enabled = false`: Sora then skips it completely.
 
 The types:
 
@@ -143,7 +137,7 @@ session_memory_limit = "200mb"
 The server types decide what else runs on the node:
 
 - An `imap`, `pop3` or `lmtp` block makes the node a backend. It starts the S3 client, the local cache, the uploader, the cleaner and the search indexer, and it needs `[s3]` and a database.
-- Sora connects to the database for those blocks, for `managesieve`, `http_admin_api` and `http_user_api`, and for a proxy that checks passwords in the database (no remote lookup, or `lookup_local_users = true`). An `http_user_api` block also uses `[s3]`, to serve message bodies.
+- Sora connects to the database for those blocks, for `managesieve`, `http_admin_api` and `http_user_api`, and for a proxy that looks users up in the database (no remote lookup, or `lookup_local_users = true`; for `user_api_proxy`, only with `lookup_local_users = true`). An `http_user_api` block also uses `[s3]`, to serve message bodies.
 - A node whose only servers are proxies with remote lookup can run without `[database]` and `[s3]`. See [Proxy and Routing](Proxy-and-Routing).
 
 ### Files with `[servers.imap]` tables
@@ -153,7 +147,7 @@ The server types decide what else runs on the node:
 ## Writing values
 
 - **Durations** are strings such as `"30s"`, `"5m"`, `"2h"` or `"1h30m"`, or whole days such as `"14d"`.
-- **Sizes** are strings such as `"512kb"`, `"25mb"`, `"1gb"`, in any case (`"25MB"` works too). A plain number is bytes. `"1.5gb"` and `"10m"` are rejected.
+- **Sizes** are strings such as `"512kb"`, `"25mb"`, `"1gb"` or `"1tb"`, in any case (`"25MB"` works too). A plain number is bytes. `"1.5gb"` and `"10m"` are rejected.
 - **Booleans** are `true` or `false`, unquoted.
 - **Networks** are CIDR blocks or single addresses: `["192.0.2.10/32", "10.0.0.7"]`.
 
@@ -161,7 +155,7 @@ The server types decide what else runs on the node:
 
 A key you leave out keeps its default. The defaults are listed in [docs/CONFIGURATION.md](https://github.com/migadu/sora/blob/main/docs/CONFIGURATION.md) and on each Config page. Three rules help when you read them:
 
-- A boolean you leave out is `false`, with a few documented exceptions such as `remote_health_checks`.
+- A boolean you leave out is `false`, with a few documented exceptions such as `remote_health_checks` and `[relay] smtp_tls`.
 - For many numbers, `0` means "use the default", not "off". The pages say where `0` means "no limit".
 - A table you write changes only the keys it names. For example, a `[server.lookup_cache]` table that sets one TTL keeps the cache on and the other keys at their defaults.
 
@@ -190,7 +184,7 @@ To check a file without starting the server:
 sora-admin --config /etc/sora/config.toml config validate
 ```
 
-It parses the file and checks server types, master passwords and duplicate names and addresses. It does not check pools, `trusted_networks`, S3 or the database.
+It runs every check that startup runs, for the parts the node would run (servers, pools, `trusted_networks`, `[s3]`, `[database]`, `[cluster]`, `[tls]` and so on), and prints the warnings that follow from the file alone as `[WARN]` lines. It connects to nothing, so it cannot tell whether the database, S3 or a remote lookup can be reached.
 
 ## Reloading
 
@@ -206,13 +200,15 @@ It parses the file and checks server types, master passwords and duplicate names
 | `lmtp_proxy` | `absolute_session_timeout`, `max_message_size` |
 | `http_admin_api` | `api_key`, `read_only_api_key`, `allowed_hosts` |
 | `http_user_api` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
-| `user_api_proxy` | `jwt_secret` |
+| `user_api_proxy` | `jwt_secret`, `allowed_origins` |
 
 Everything else needs a restart:
 
 - Any other key in a `[[server]]` block. Sora logs `Config reload: server settings changed but require restart to take effect` with the keys.
-- New, removed or renamed `[[server]]` blocks. They are not started or stopped; Sora reports them.
-- Every global section. Sora logs that a restart is needed for each one that changed.
+- New, removed, renamed or disabled (`enabled = false`) `[[server]]` blocks, and a changed `type`. Nothing is started or stopped; Sora reports them.
+- Every global section. Sora logs one line, `Config reload: global settings changed but require restart to take effect`, with the names of the keys that changed. A change to `trusted_networks` is also logged on its own as a warning.
+
+A reload also runs the startup checks on the new file and logs each problem as an error, so you learn at once if the next restart would fail.
 
 If the new file does not parse, Sora logs `Config reload failed - keeping current config` and changes nothing. The signals and the shutdown order are described in [OPERATIONS.md](https://github.com/migadu/sora/blob/main/docs/OPERATIONS.md).
 
@@ -249,7 +245,7 @@ If the new file does not parse, Sora logs `Config reload failed - keeping curren
 ## Before you go to production
 
 - Read the startup warnings once with your final file. There should be no unknown keys.
-- Set `[uploader] path` and `[local_cache] path` to directories that survive a reboot.
+- Make sure `[uploader] path` and `[local_cache] path` (by default under `/var/spool/sora` and `/var/cache/sora`) exist and survive a reboot.
 - Use TLS on every listener that faces the internet ([TLS configuration](Config-TLS)).
 - Set `[servers] trusted_networks` to your proxies' addresses only ([Authentication and Limits configuration](Config-Authentication-and-Limits)).
 - Add a `metrics` server on a private address with `allowed_hosts` ([Logging and Metrics configuration](Config-Logging-and-Metrics#metrics-server)), and set up the alerts on [Monitoring](Monitoring).

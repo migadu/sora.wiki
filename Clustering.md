@@ -1,4 +1,4 @@
-Sora nodes can join a cluster: they find each other over a gossip protocol and share a small amount of live state. This page explains when you need the cluster, exactly what it shares and what it does not, how the leader is chosen, and what happens when a node or the network fails. It is for operators who run more than one Sora node, or a proxy that needs per-user limits. Every key is on [Cluster configuration](Config-Cluster), [Cluster setup](Setup-Cluster) walks through a deployment, and the full reference is [CLUSTER.md](https://github.com/migadu/sora/blob/main/docs/CLUSTER.md).
+Sora nodes can join a cluster: they find each other over a gossip protocol and share a small amount of live state. This page explains when you need the cluster, exactly what it shares (connection counts, kicks, backend affinity, password-guessing protection, Let's Encrypt leadership) and what it does not, how the leader is chosen, and what happens when a node or the network fails. It is for operators who run more than one Sora node, or a proxy that needs per-user limits. Every key is on [Cluster configuration](Config-Cluster), [Cluster setup](Setup-Cluster) walks through a deployment, and the full reference is [CLUSTER.md](https://github.com/migadu/sora/blob/main/docs/CLUSTER.md).
 
 ## What the cluster is
 
@@ -16,10 +16,12 @@ You need it as soon as you want one of these:
 
 | You want | Why it needs the cluster |
 |---|---|
-| `max_connections_per_user` or `max_connections_per_user_per_ip` on an IMAP, POP3 or ManageSieve proxy | A proxy only counts per-user connections in cluster mode. Without the cluster the two keys do nothing on a proxy, even on a single proxy node. |
+| `max_connections_per_user` or `max_connections_per_user_per_ip` on an IMAP, POP3 or ManageSieve proxy | A proxy only counts per-user connections in cluster mode. Without the cluster the two keys do nothing on a proxy, even on a single proxy node, and startup warns about them. |
 | To kick a user's proxy sessions (`sora-admin connections kick`, or the admin API) | A kick reaches proxy sessions only through the cluster's connection tracking. |
 | `enable_affinity = true` on a proxy, so a user keeps landing on the same backend | The affinity store only exists in cluster mode, with `[cluster.affinity] enabled = true`. |
 | Several nodes that get certificates from Let's Encrypt | Without the cluster every node orders and renews every certificate on its own. |
+| `max_connections_per_ip` on IMAP, POP3 or ManageSieve proxies, counted over all proxy nodes | Without the cluster each proxy listener counts only its own connections. |
+| Password-guessing protection (`auth_rate_limit`) shared by IMAP, POP3 or ManageSieve proxies | Without the cluster each proxy listener counts failures and blocks addresses on its own, so an attacker starts afresh on every node. |
 
 A single proxy node can be a cluster of one. Set `enabled = true` with no `peers`; the node is then its own leader.
 
@@ -61,10 +63,27 @@ Affinity remembers which backend a user was last sent to, per protocol, so the n
 
 The cluster shares the affinity store:
 
-- The store runs on a node when the cluster is on and `[cluster.affinity] enabled = true`.
+- The store runs on a node when the cluster is on and `[cluster.affinity] enabled = true` (the default). Without it, `enable_affinity` does nothing: the proxy routes by consistent hash, and startup warns about it.
 - Every change is gossiped to all nodes. The newest assignment wins.
 - An entry lives for `[cluster.affinity] ttl`, 24 hours by default.
 - There is no full-state swap for affinity. A node that joins later only learns new assignments, unless you give it `[cluster.affinity] cache_path`, a local SQLite file it saves entries to and reloads at startup.
+
+### Per-IP connection limits
+
+On IMAP, POP3 and ManageSieve proxies, `max_connections_per_ip` caps how many connections one client address may hold. In cluster mode the count covers every proxy listener of that protocol that sets the key, on every node. Without the cluster each listener counts on its own.
+
+The counts behave like the per-user counts above: eventually consistent, repaired by the 30-second state swap, and a vanished node's counts are dropped after 5 to 10 minutes. Addresses in `[servers] trusted_networks` are not counted. On backends and on the User API proxy the limit is always per listener.
+
+### Password-guessing protection
+
+In cluster mode, IMAP, POP3 and ManageSieve proxies with `auth_rate_limit` share their rate limiter with the other listeners of the same protocol, on every node and on their own node (for example an IMAP proxy on 143 and another on 993). `[cluster.rate_limit_sync]` controls it, and it is on by default:
+
+- **IP blocks** (`sync_blocks`): when an address reaches `max_attempts_per_ip`, every listener of the protocol blocks it until the same time.
+- **Failure counts and delays** (`sync_failure_counts`): once an address has reached `delay_start_threshold` failures, each further failure is shared, so the progressive delay grows on every node. A successful login from the address clears its count everywhere, except on a listener that blocks the address.
+- **Per-name failures** are always shared while sharing is on.
+- The short per-listener blocks (Tier 1) are never shared.
+
+Each listener applies what it receives under its own settings: an address in its `exempt_networks` is never blocked, and a received delay is capped at its `max_delay`. Set the `[cluster.rate_limit_sync]` keys the same on every node. There is no full-state swap for this state: a restarted node forgets its blocks and learns new ones from gossip. `sora-admin stats blocked` lists one node's blocks, the received ones included. See [Authentication](Authentication) for the rate limiter itself.
 
 ### Leadership for Let's Encrypt
 
@@ -77,7 +96,8 @@ Many things are not shared. Knowing which saves surprises:
 | Thing | Where it lives |
 |---|---|
 | `max_connections` | Each listener on each node. |
-| Per-user limits on backends | Each backend server. |
+| Per-user limits and `max_connections_per_ip` on backends, and `max_connections_per_ip` on the User API proxy | Each listener. |
+| Rate limits of the backends, the User API and the User API proxy, and the proxies' Tier 1 blocks | Each listener, in memory. |
 | Proxy lookup cache | Each proxy server, in memory. The cluster only tells it to drop a user's entries. |
 | Proxy auth cache (`[auth_cache]`) | A SQLite file on each proxy node. |
 | Backend health | Each proxy checks its backends itself. |
@@ -99,7 +119,7 @@ Nothing except Let's Encrypt cares which node leads. That has one trap: if your 
 
 Each node listens on one IP address and port (`addr`, default port 7946) and tells the others to reach it there. That is why `addr` must be the node's real private IP address, IPv4 or IPv6: `0.0.0.0`, `::`, `localhost` and host names all stop startup.
 
-At startup the node contacts the nodes in `peers`. Reaching one live member is enough to learn about all of them. If none answers, the node starts anyway and retries every 10 seconds. For as long as it runs, it keeps re-joining the peers in its list that are not members, so a node that comes back, or the other side of a healed network split, rejoins without a restart.
+At startup the node contacts the nodes in `peers`. Reaching one live member is enough to learn about all of them. If none answers, the node starts anyway. Every 10 seconds, for as long as it runs, it joins again the peers in its list that are not members, so a node that comes back, or the other side of a healed network split, rejoins without a restart. List each peer by the address in its own `addr`; a host name that resolves to several nodes works too.
 
 Open the gossip port between the cluster nodes on **both TCP and UDP**. UDP carries the gossip and the health probes; TCP carries joins, the 30-second full-state swap, and kicks. Nothing else needs to reach it.
 
@@ -115,19 +135,19 @@ A node with a different key cannot join. Sora takes only one key, so changing it
 
 **A node stops cleanly.** It closes its sessions, announces that it leaves, and the others remove it at once. The leader is recomputed within 5 seconds.
 
-**A node crashes or loses the network.** The others notice within a few seconds (up to about half a minute in a larger cluster) and recompute the leader. They keep its connection counts for 5 minutes.
+**A node crashes or loses the network.** The others notice within a few seconds (up to about half a minute in a larger cluster) and recompute the leader. They keep its connection counts for 5 minutes (per-IP counts up to 10). IP blocks it sent stay in force until they end.
 
 **The leader dies.** The next smallest name takes over Let's Encrypt. If the old leader was in the middle of ordering a certificate, new orders for that name may wait up to 10 minutes for its database claim to expire. Certificates already stored keep working everywhere.
 
-**A node restarts.** It joins through `peers`, gets connection counts at the next full-state swap (within about 30 seconds), and only new affinity entries unless `cache_path` is set.
+**A node restarts.** It joins through `peers`, gets connection counts at the next full-state swap (within about 30 seconds), only new affinity entries unless `cache_path` is set, and rate-limit state only from new gossip.
 
 **The network splits.** Each side sees only its own nodes and picks its own leader. Proxies keep working; after 5 minutes each side stops counting the other side's connections. Once the network is back, the nodes re-join the peers in their lists, and the two sides become one cluster with one leader again.
 
-**Clocks drift.** Every message carries the sender's time, and receivers ignore messages more than 5 minutes old. A node whose clock is more than 5 minutes behind has its kicks, counts and affinity changes ignored. Run NTP on every node.
+**Clocks drift.** Every message carries the sender's time, and receivers ignore messages more than 5 minutes old. A node whose clock is more than 5 minutes behind has its kicks, counts, affinity changes and rate-limit events ignored. Run NTP on every node.
 
 ## What to watch
 
-- **The log.** At startup look for `Cluster manager initialized` (with `members` and `leader`) and for `Cluster leader changed`; every node should name the same leader. `Failed to join cluster peers` means a peer was unreachable or has a different key.
+- **The log.** At startup look for `Cluster manager initialized` (with `members` and `leader`) and for `Cluster leader changed`; every node should name the same leader. `Failed to join cluster peers` at startup, or `Cluster: Configured peers are not members and could not be joined - retrying` later, means a peer is unreachable or has a different key. `Cluster: Rejoined configured peers` says it is back.
 - **Metrics.** `sora_connection_tracker_broadcast_queue_size` should stay low; if it keeps growing, gossip is not getting out. `sora_connection_tracker_users` should be about the same on every proxy node of one protocol, since each node counts the whole cluster's users. See [Monitoring](Monitoring).
 - **The gossip port.** `nc -zv 10.0.0.12 7946` checks TCP. UDP needs a firewall rule you can see; it cannot be tested this way.
 
